@@ -7,9 +7,12 @@ set -euo pipefail
 #   - Host directories the compose stack bind-mounts
 #   - Unattended cert renewal via a systemd timer
 #     (see scripts/install-cert-renew-timer.sh)
+#   - Daily state backups via a systemd timer
+#     (see scripts/install-backup-timer.sh)
 #   - Initial TLS cert issuance (see scripts/issue-initial-cert.sh)
 #   - Starts the Compose stack
-#   - SSH, LAN-scoped firewall access, and automatic OS/container updates
+#   - SSH public-key bootstrap and key-only auth, LAN-scoped firewall
+#     access, and automatic OS/container updates
 #
 # Run as root (from the local/ directory):
 #   sudo ./provision.sh
@@ -53,6 +56,12 @@ if [ ! -f "$ENV_FILE" ]; then
   read -r -p "Home node's static IP on the LAN [192.168.1.166]: " HOMELAB_IP || HOMELAB_IP=""
   HOMELAB_IP="${HOMELAB_IP:-192.168.1.166}"
 
+  read -r -p "Jellyfin media directory on the host [/mnt/jellyfin/media]: " JELLYFIN_MEDIA_DIR || JELLYFIN_MEDIA_DIR=""
+  JELLYFIN_MEDIA_DIR="${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}"
+
+  read -r -p "Backup destination directory [/mnt/media/homelab-backups]: " BACKUP_DIR || BACKUP_DIR=""
+  BACKUP_DIR="${BACKUP_DIR:-/mnt/media/homelab-backups}"
+
   read -r -p "Timezone [America/Chicago]: " TZ || TZ=""
   TZ="${TZ:-America/Chicago}"
 
@@ -68,10 +77,11 @@ if [ ! -f "$ENV_FILE" ]; then
   # survive; umask keeps the file private from the moment it's created.
   ( umask 077
     DOMAIN="$DOMAIN" HOMELAB_IP="$HOMELAB_IP" TZ="$TZ" PIHOLE_PASSWORD="$PIHOLE_PASSWORD" \
+    JELLYFIN_MEDIA_DIR="$JELLYFIN_MEDIA_DIR" BACKUP_DIR="$BACKUP_DIR" \
     awk '
-      BEGIN { split("DOMAIN HOMELAB_IP TZ PIHOLE_PASSWORD", keys, " ") }
+      BEGIN { split("DOMAIN HOMELAB_IP TZ PIHOLE_PASSWORD JELLYFIN_MEDIA_DIR BACKUP_DIR", keys, " ") }
       {
-        for (i = 1; i <= 4; i++)
+        for (i = 1; i <= 6; i++)
           if (index($0, keys[i] "=") == 1) { print keys[i] "=" ENVIRON[keys[i]]; next }
         print
       }
@@ -81,7 +91,7 @@ if [ ! -f "$ENV_FILE" ]; then
   chmod 600 "$ENV_FILE"
 
   # Fail loudly if .env.example and the prompt list ever drift apart.
-  for key in DOMAIN HOMELAB_IP TZ PIHOLE_PASSWORD; do
+  for key in DOMAIN HOMELAB_IP TZ PIHOLE_PASSWORD JELLYFIN_MEDIA_DIR BACKUP_DIR; do
     if ! grep -q "^$key=" "$ENV_FILE"; then
       echo "ERROR: $key missing from $ENV_FILE; update the prompt list in $0." >&2
       exit 1
@@ -94,6 +104,10 @@ fi
 DOMAIN="$(grep -E '^DOMAIN=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
 : "${DOMAIN:?DOMAIN must be set in local/.env (delete it to redo the setup prompts)}"
 HOMELAB_IP="$(grep -E '^HOMELAB_IP=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
+# .env files created before this variable existed fall back to the same
+# default compose.yml uses, so they keep working unchanged.
+JELLYFIN_MEDIA_DIR="$(grep -E '^JELLYFIN_MEDIA_DIR=' "$ENV_FILE" | tail -n1 | cut -d= -f2-)"
+JELLYFIN_MEDIA_DIR="${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}"
 
 # -------------------------------------------------------- SSH and firewall
 log "Installing OpenSSH Server, UFW, and unattended-upgrades"
@@ -101,16 +115,83 @@ apt-get update
 apt-get install -y openssh-server ufw unattended-upgrades
 systemctl enable --now ssh
 
-# Harden SSH: key-only auth, no root login. The invoking user's authorized_keys
-# must already be in place (or password auth will be locked out).
+# Install the invoking user's public keys BEFORE disabling password auth, so
+# key logins work the moment sshd reloads with the hardened config.
+USER_HOME="$(getent passwd "$INVOKING_USER" | cut -d: -f6)"
+SSH_DIR="$USER_HOME/.ssh"
+AUTH_KEYS="$SSH_DIR/authorized_keys"
+
+if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
+  echo "ERROR: cannot determine the home directory of $INVOKING_USER." >&2
+  exit 1
+fi
+
+has_keys() {
+  [ -f "$AUTH_KEYS" ] && grep -qv -e '^$' -e '^#' "$AUTH_KEYS"
+}
+
+# ssh's StrictModes rejects looser ownership/permissions.
+mkdir -p "$SSH_DIR"
+chown "$INVOKING_USER:$INVOKING_USER" "$SSH_DIR"
+chmod 0700 "$SSH_DIR"
+if [ ! -f "$AUTH_KEYS" ]; then
+  ( umask 077; : > "$AUTH_KEYS" )
+fi
+chown "$INVOKING_USER:$INVOKING_USER" "$AUTH_KEYS"
+chmod 0600 "$AUTH_KEYS"
+
+if has_keys; then
+  log "$INVOKING_USER already has SSH keys in authorized_keys, skipping key prompt"
+else
+  log "Collecting SSH public keys for $INVOKING_USER"
+  echo "Password authentication is about to be disabled, so add at least one"
+  echo "public key now. On your client: ssh-keygen, then paste the contents of"
+  echo "~/.ssh/id_ed25519.pub (or id_rsa.pub) below — one key per line, empty"
+  echo "line to finish. Leave it empty to keep password auth for now."
+  while :; do
+    read -r -p "SSH public key: " SSH_KEY \
+      || { echo; echo "ERROR: input closed." >&2; exit 1; }
+    [ -z "$SSH_KEY" ] && break
+    SSH_KEY="${SSH_KEY%$'\r'}"
+    case "$SSH_KEY" in
+      ssh-*|ecdsa-*|sk-*)
+        if grep -qxF -- "$SSH_KEY" "$AUTH_KEYS"; then
+          echo "  Already present, skipping."
+        else
+          printf '%s\n' "$SSH_KEY" >> "$AUTH_KEYS"
+          echo "  Added."
+        fi
+        ;;
+      *)
+        echo "  Not a public key line (expected e.g. ssh-ed25519 AAAA… comment),"
+        echo "  skipping."
+        ;;
+    esac
+  done
+fi
+
+# Harden SSH: key-only auth, no root login. With no keys installed, keep
+# password auth rather than locking the user out; re-run provision.sh and add
+# a key to complete the hardening.
 log "Hardening SSH (key-only auth, no root login)"
 install -d -m 0755 /etc/ssh/sshd_config.d
-tee /etc/ssh/sshd_config.d/90-homelab.conf > /dev/null <<'EOF'
+if has_keys; then
+  tee /etc/ssh/sshd_config.d/90-homelab.conf > /dev/null <<'EOF'
 PasswordAuthentication no
 PermitRootLogin no
 PubkeyAuthentication yes
 KbdInteractiveAuthentication no
 EOF
+else
+  echo "WARNING: no public keys in $AUTH_KEYS — leaving password"
+  echo "authentication enabled to avoid a lockout."
+  tee /etc/ssh/sshd_config.d/90-homelab.conf > /dev/null <<'EOF'
+PermitRootLogin no
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+EOF
+fi
+sshd -t
 systemctl reload ssh
 
 # The Wireguard tunnel to the edge VPS (see local/wireguard/wg0.conf). The
@@ -204,7 +285,10 @@ ufw --force enable
 # and add explicit DOCKER-USER rules so the tunnel/LAN scoping is enforced
 # even for Docker-published ports.
 log "Installing DOCKER-USER iptables rules for LAN/tunnel scoping"
-apt-get install -y iptables-persistent
+# noninteractive: otherwise iptables-persistent pauses the script on a
+# debconf prompt asking whether to save the current rules; the explicit
+# netfilter-persistent save below makes that choice irrelevant anyway.
+DEBIAN_FRONTEND=noninteractive apt-get install -y iptables-persistent
 # Allow established/related, loopback, LAN, and tunnel; drop the rest.
 # Docker's DOCKER-USER chain is jumped to before DOCKER, so this gates all
 # Docker-published ports.
@@ -255,10 +339,11 @@ fi
 log "Creating host directories for bind mounts"
 # Certbot state (nginx mounts it read-only; certbot needs write access).
 mkdir -p /etc/letsencrypt /var/lib/letsencrypt /var/log/letsencrypt
-# Jellyfin media — adjust layout to taste; compose expects these paths.
-mkdir -p /mnt/jellyfin/media/music /mnt/jellyfin/media/movies /mnt/jellyfin/media/tv
+# Jellyfin media — JELLYFIN_MEDIA_DIR from local/.env (a dedicated drive or
+# NAS mount works; compose bind-mounts the music/movies/tv subdirectories).
+mkdir -p "$JELLYFIN_MEDIA_DIR/music" "$JELLYFIN_MEDIA_DIR/movies" "$JELLYFIN_MEDIA_DIR/tv"
 # Let the invoking user (and containers via UID mapping) manage media.
-chown -R "$INVOKING_USER:$INVOKING_USER" /mnt/jellyfin
+chown -R "$INVOKING_USER:$INVOKING_USER" "$JELLYFIN_MEDIA_DIR"
 
 # ------------------------------------------------- Cert renewal timer -----
 log "Installing cert renewal systemd units"
@@ -267,6 +352,10 @@ log "Installing cert renewal systemd units"
 # ------------------------------------------------ Compose update timer -----
 log "Installing weekly Compose image update timer"
 "$SCRIPT_DIR/scripts/install-compose-update-timer.sh"
+
+# ---------------------------------------------------- Backup timer ---------
+log "Installing daily state backup timer"
+"$SCRIPT_DIR/scripts/install-backup-timer.sh"
 
 # ------------------------------------------------------- Initial TLS cert --
 CERT_DIR="/etc/letsencrypt/live/$DOMAIN"
@@ -304,5 +393,6 @@ log "Provisioning complete for domain: $DOMAIN"
 echo "  - Stack: docker compose ps"
 echo "  - Renewal timer: systemctl list-timers certbot-renew.timer"
 echo "  - Compose update timer: systemctl list-timers homelab-compose-update.timer"
+echo "  - Backups: systemctl list-timers homelab-backup.timer"
 echo "  - Next: point your router's DHCP DNS at $HOMELAB_IP (see readme 'Local DNS')"
 echo "  - If you were added to the docker group, log out and back in first."

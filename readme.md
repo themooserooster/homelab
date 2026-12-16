@@ -77,6 +77,13 @@ below):
   Jellyfin's published URL, and the TLS scripts all read it.
 * `HOMELAB_IP` — the home node's static IP on the LAN. Pi-hole's DNS listener
   (port 53) binds to it.
+* `JELLYFIN_MEDIA_DIR` — host directory holding Jellyfin's media. Compose
+  bind-mounts its `music/`, `movies/`, and `tv/` subdirectories into the
+  container, and provision.sh creates them if missing. Point it at a
+  dedicated drive or a NAS mount when you have one.
+* `BACKUP_DIR` — where the daily state backup lands (see "Backups").
+  Should be a different physical disk than the OS drive; the backup script
+  refuses to write to the OS filesystem.
 * `TZ` — timezone for containers that honor it (Pi-hole).
 * `PIHOLE_PASSWORD` — Pi-hole web UI password.
 
@@ -114,15 +121,24 @@ default), then:
    the app ports (80, 443, 53, 8083, 8096, 51820/udp) from the connected LAN
    subnet, plus SSH, 80, 443, and 51820/udp from the Wireguard tunnel
    (`10.0.0.0/24`).
+1. Hardens SSH to public-key-only auth (no root login). If your user's
+   `authorized_keys` has no keys yet, provisioning prompts for them first —
+   paste one public key per line (on the client: `ssh-keygen`, then the
+   contents of `~/.ssh/id_ed25519.pub`), empty line to finish. If you decline
+   and no keys exist, password auth is left enabled to avoid a lockout;
+   re-running provision.sh after adding keys completes the hardening.
 1. Installs Docker Engine and the compose plugin and adds your user to the
    `docker` group (takes effect on next login).
 1. Creates the host directories the compose stack bind-mounts
-   (`/etc/letsencrypt`, `/mnt/jellyfin/media/*`).
+   (`/etc/letsencrypt`, `$JELLYFIN_MEDIA_DIR/{music,movies,tv}`).
 1. Installs `certbot-renew.timer` (via
    [local/scripts/install-cert-renew-timer.sh](local/scripts/install-cert-renew-timer.sh)),
    which runs `local/scripts/renew-and-reload.sh` twice daily for unattended
    cert renewal, and `homelab-compose-update.timer`, which applies container
    image updates every Sunday at 04:00 local time.
+1. Installs `homelab-backup.timer`, which copies the stack's state (Jellyfin
+   config, Pi-hole data, Wireguard keys, certs, `local/.env`) to `BACKUP_DIR`
+   daily at 04:30 local time (see "Backups" below).
 1. Issues the initial TLS cert (see "TLS Cert Workflow" below): if
    `/etc/letsencrypt/cloudflare.ini` doesn't exist yet, it prompts for a
    Cloudflare API token (input hidden, file written root-only) and runs
@@ -267,3 +283,60 @@ Run an update immediately with:
 ```bash
 sudo systemctl start homelab-compose-update.service
 ```
+
+## Backups
+
+`homelab-backup.timer` (installed by provisioning) runs
+[local/scripts/backup-homelab-state.sh](local/scripts/backup-homelab-state.sh)
+daily at 04:30 local time (with up to a five-minute randomized delay). It
+briefly stops `jellyfin` and `pihole` — both run SQLite databases — so their
+state is copied while quiescent, then restarts them. The restart also
+happens if the backup fails midway, so a broken backup never leaves the
+stack down. Nginx and Wireguard don't need to be stopped: one is stateless
+and the other's config doesn't change at runtime.
+
+What lands in `BACKUP_DIR` (default `/mnt/media/homelab-backups`, which
+should be a different physical disk than the OS drive):
+
+* `jellyfin-config/` — `local/.jellyfin/config`: library database, users,
+  watch state, metadata, and artwork (logs and transcode temporaries are
+  excluded)
+* `pihole-etc-pihole/` — `local/.pihole/etc-pihole`
+* `wireguard/` — `local/wireguard` (tunnel private keys)
+* `letsencrypt/` — `/etc/letsencrypt` (certs plus the Cloudflare API token)
+* `env` — `local/.env`
+
+Backups are plain timestamped directories (`backup-YYYYMMDD-HHMMSS/`),
+root-only (`700`/`600`) since they contain secrets. The newest seven are
+kept; older ones are pruned. A directory without `BACKUP_INFO.txt` is an
+incomplete/failed run and is safe to delete. If `BACKUP_DIR` resolves to
+the OS filesystem — which almost always means the backup drive isn't
+mounted — the script fails loudly instead of silently filling the system
+disk.
+
+Check the schedule, trigger a run manually, and review the outcome:
+
+```bash
+systemctl list-timers homelab-backup.timer
+sudo systemctl start homelab-backup.service
+sudo journalctl -u homelab-backup.service
+```
+
+### Restoring
+
+Stop the matching services first, remove the current state, and copy a
+backup over it (`cp -a` preserves ownership and permissions):
+
+```bash
+cd /opt/homelab/local
+docker compose stop jellyfin pihole
+sudo rm -rf .jellyfin/config
+sudo cp -a /mnt/media/homelab-backups/backup-20261209-043000/jellyfin-config .jellyfin/config
+docker compose start jellyfin pihole
+```
+
+The same pattern applies to the other components: `pihole-etc-pihole` →
+`local/.pihole/etc-pihole`, `wireguard` → `local/wireguard`,
+`letsencrypt` → `/etc/letsencrypt`, and `env` → `local/.env`. These are
+live databases, so always stop the matching service before copying state
+back. And test a restore once — an untested backup is no backup at all.
