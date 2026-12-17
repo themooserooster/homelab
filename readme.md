@@ -37,6 +37,11 @@ Pi-hole runs on the home node and serves DNS for the whole home network, so
 traffic to hosted apps resolves to the home node and never leaves the LAN. It
 also filters ads and trackers, forwarding unblocked queries to Quad9 (9.9.9.9).
 
+Pi-hole is DNS-only in this setup — the LAN's DHCP server stays on the
+router. If you ever move DHCP onto Pi-hole as well, keep
+[local_recovery/](local_recovery/readme.md) handy: it holds the break-glass
+static-IP tool for reaching the router while the homelab is offline.
+
 * DNS: `53/tcp` and `53/udp` on the home node, bound to `HOMELAB_IP`
 * Web UI: `https://dns.$DOMAIN/admin` from LAN clients using Pi-hole for DNS
   (after the wildcard certificate is issued and Nginx is running)
