@@ -7,7 +7,7 @@ The idea here is to have a basic but secure homelab setup that can be accessed i
 The homelab itself should use as "vanilla" an open source tech stack as possible. To that end, it assumes Ubuntu Server LTS as the base host environment (headless), Docker to contain all the applications with as little changes to the Ubuntu host environment as possible. Nginx will be used to host all the applications and Certbot from Let's Encrypt will create and maintain the HTTPS certs.
 
 * Two nodes:
-  1. The "home" node located on premises in the house, which hosts all the applications in docker containers, creates and updates the HTTPS/SSL certs in a host level cron job, and serves local DNS on the home network so all home network traffic going to hosted applications doesn't have to leave the home network and consume edge node bandwidth. All hosted applications will be at `https://<app>.$DOMAIN` (see `DOMAIN` in `local/.env`).
+  1. The "home" node located on premises in the house, which hosts all the applications in docker containers, creates and updates the HTTPS/SSL certs in a host level cron job, and serves local DNS and DHCP on the home network so all home network traffic going to hosted applications doesn't have to leave the home network and consume edge node bandwidth. All hosted applications will be at `https://<app>.$DOMAIN` (see `DOMAIN` in `local/.env`).
   2. The "edge" node, a lightweight VPS in a major cloud provider (DigitalOcean) that forwards network traffic to the "home" node for it to handle. The edge node should not use or rely on a VPN connection between clients and the edge node. The edge node leverages all the security features of the cloud provider.
 * A Wireguard VPN connecting the two nodes. The edge node should forward all legitimate traffic to the home node via the Wireguard VPN connection.
   * I don't have an opinion on how the two nodes should establish the wireguard.
@@ -23,26 +23,34 @@ This homelab setup has two main parts:
 
 ## Apps
 
-All apps are reachable from the LAN on their default ports (bound to
-`HOMELAB_IP`), in addition to the HTTPS reverse proxy at `https://<app>.$DOMAIN`:
+All apps are reachable from the LAN on their default ports (Jellyfin is
+Docker-published and bound to `HOMELAB_IP`; Pi-hole runs host-networked —
+see "Local DNS and DHCP" below), in addition to the HTTPS reverse proxy at
+`https://<app>.$DOMAIN`:
 
 * Jellyfin — `http://<HOMELAB_IP>:8096`
-* Pi-hole (local DNS + ad blocking) — `http://<HOMELAB_IP>:8083/admin`, DNS on
-  `<HOMELAB_IP>:53`
+* Pi-hole (local DNS + DHCP + ad blocking) — web UI at
+  `http://<HOMELAB_IP>:8083/admin`, DNS on `53/tcp+udp`, DHCP on `67/udp`
 * Immich (Someday)
 
-## Local DNS (Pi-hole)
+## Local DNS and DHCP (Pi-hole)
 
-Pi-hole runs on the home node and serves DNS for the whole home network, so
-traffic to hosted apps resolves to the home node and never leaves the LAN. It
-also filters ads and trackers, forwarding unblocked queries to Quad9 (9.9.9.9).
+Pi-hole runs on the home node and serves DNS *and DHCP* for the whole home
+network, so traffic to hosted apps resolves to the home node and never
+leaves the LAN. It also filters ads and trackers, forwarding unblocked
+queries to Quad9 (9.9.9.9). Two constraints shape the design: the router's
+own DHCP server must stay disabled (exactly one DHCP server per LAN), and
+the home node itself is statically configured via netplan (provision.sh
+writes it — see the runbook below), since it cannot lease an address from
+the DHCP server running inside itself. While the
+homelab is offline, no new client can join the LAN;
+[local_recovery/](local_recovery/readme.md) holds the break-glass static-IP
+tool and the full recovery playbook for that case.
 
-Pi-hole is DNS-only in this setup — the LAN's DHCP server stays on the
-router. If you ever move DHCP onto Pi-hole as well, keep
-[local_recovery/](local_recovery/readme.md) handy: it holds the break-glass
-static-IP tool for reaching the router while the homelab is offline.
-
-* DNS: `53/tcp` and `53/udp` on the home node, bound to `HOMELAB_IP`
+* DNS: `53/tcp` and `53/udp`, served from the host's network stack (the
+  container is host-networked; UFW scopes access to the LAN)
+* DHCP: `67/udp` — DHCP is broadcast-based and cannot traverse Docker's
+  bridge NAT, which is why the container runs with `network_mode: host`
 * Web UI: `https://dns.$DOMAIN/admin` from LAN clients using Pi-hole for DNS
   (after the wildcard certificate is issued and Nginx is running)
 * Direct access from the LAN: `http://<HOMELAB_IP>:8083/admin`
@@ -65,11 +73,95 @@ remove any duplicate records previously added through Local DNS → Records.
 
 * Upstream DNS is set via `FTLCONF_dns_upstreams=9.9.9.9` in
   [local/compose.yml](local/compose.yml).
-* `FTLCONF_dns_listeningMode=ALL` is required because the container runs on
-  Docker's default bridge network.
+* `FTLCONF_dns_listeningMode=ALL` binds every host interface; the container
+  is host-networked, and UFW is what scopes DNS to the LAN.
 * The timezone is set via `TZ` in `local/.env`.
 * Nginx serves the Pi-hole UI over HTTPS using the existing wildcard
-  certificate; its direct HTTP fallback is bound to the homelab host only.
+  certificate; nginx (on the Docker bridge) reaches the host-networked web
+  UI at `http://$HOMELAB_IP:8083`.
+
+### DHCP
+
+Pi-hole is the LAN's DHCP server (`FTLCONF_dhcp_active=true` in
+[local/compose.yml](local/compose.yml)). Defaults suit the AT&T LAN
+(192.168.1.0/24, router at 192.168.1.254): leases from 192.168.1.100 to
+192.168.1.200 for 24 hours, with the router handed out as the clients'
+default gateway. Override via `local/.env` (`PIHOLE_DHCP_START`,
+`PIHOLE_DHCP_END`, `PIHOLE_DHCP_ROUTER`, `PIHOLE_DHCP_LEASETIME` — see
+[local/.env.example](local/.env.example)). The home node's own addresses
+(`HOMELAB_IP` and the diagnostic WiFi address) must sit outside the lease
+range.
+
+### Switching the LAN to Pi-hole DHCP
+
+Order matters — out of order, you either strand the home node's address or
+briefly run two DHCP servers:
+
+1. **Provision the node — the static netplan is built in.** Among its last
+   steps, provision.sh writes `/etc/netplan/99-homelab.yaml` for the active
+   LAN interface — `HOMELAB_IP`, the auto-detected gateway, DNS `1.1.1.1` —
+   and applies it. When the address is unchanged it applies via
+   `netplan try` (confirm with ENTER; auto-rollback after 120s otherwise);
+   when the address *changes* it applies directly, so a remote SSH session
+   drops — reconnect to `HOMELAB_IP` once provisioning completes. It can
+   also configure the diagnostic WiFi interface (its own static address,
+   higher route metric), and reuses an existing WiFi block when
+   regenerating. If the interface already holds `HOMELAB_IP` statically —
+   however you configured it — provisioning leaves your networking alone.
+   What it writes (ethernet primary, WiFi fallback):
+
+   ```yaml
+   network:
+     version: 2
+     ethernets:
+       enx112233445566:
+         dhcp4: false
+         addresses: [192.168.1.166/24]
+         routes:
+           - {to: default, via: 192.168.1.254}
+         nameservers:
+           addresses: [1.1.1.1]
+     wifis:
+       wlp3s0:
+         dhcp4: false
+         addresses: [192.168.1.167/24]
+         routes:
+           # Higher metric: WiFi is the diagnostic fallback, not the primary.
+           - {to: default, via: 192.168.1.254, metric: 200}
+         nameservers:
+           addresses: [1.1.1.1]
+         access-points:
+           "YourSSID":
+             password: "wifi-password"
+   ```
+
+   Prefer to roll it by hand instead? Interface names come from `ip link`
+   (USB ethernet is usually `enx…`, built-in `enp…`, WiFi `wl…`); write the
+   YAML above to `/etc/netplan/99-homelab.yaml`, `sudo chmod 600` it (it
+   holds the WiFi password), and apply with `sudo netplan try` — it
+   auto-rolls-back if you don't confirm, which keeps a remote SSH session
+   alive. Either way, the host resolves via `1.1.1.1`, deliberately not
+   Pi-hole, so it never depends on its own containers for DNS.
+
+2. **Disable the router's DHCP** — right before or right after
+   provisioning: Pi-hole starts serving DHCP the moment the stack comes
+   up, and two DHCP servers on one LAN race each other. AT&T gateway:
+   `http://192.168.1.254` → Home Network settings → disable DHCP (or
+   shrink the pool to nothing, depending on firmware). Also check that
+   Pi-hole's lease range (default 192.168.1.100–200) doesn't cover the
+   home node's own addresses or any other statically-configured device.
+
+3. **Verify**: the Pi-hole web UI's DHCP page lists leases as clients
+   renew (existing clients keep their old router-issued leases until those
+   expire; toggling Wi-Fi or `nmcli con up "<connection>"` forces an
+   immediate renewal), and on a client `resolvectl status` (or
+   `/etc/resolv.conf`) shows `192.168.1.166` as the DNS server with the
+   default route via `192.168.1.254`.
+
+When the homelab comes back up after being offline, the router's DHCP is
+still off — that's the design. If a machine can't get online because the
+homelab is down, [local_recovery/](local_recovery/readme.md) is the
+playbook.
 
 ## Customizing for your own homelab
 
@@ -89,6 +181,11 @@ below):
 * `BACKUP_DIR` — where the daily state backup lands (see "Backups").
   Should be a different physical disk than the OS drive; the backup script
   refuses to write to the OS filesystem.
+* Pi-hole DHCP settings (optional, commented out by default):
+  `PIHOLE_DHCP_START`, `PIHOLE_DHCP_END`, `PIHOLE_DHCP_ROUTER`,
+  `PIHOLE_DHCP_LEASETIME` — the lease range, the gateway option handed to
+  clients, and the lease time in hours. Defaults suit 192.168.1.0/24 with
+  the router at 192.168.1.254.
 * `TZ` — timezone for containers that honor it (Pi-hole).
 * `PIHOLE_PASSWORD` — Pi-hole web UI password.
 
@@ -123,9 +220,12 @@ your user, so it's safe even though `/opt` directories are world-readable by
 default), then:
 
 1. Installs OpenSSH Server, UFW, and unattended-upgrades, and allows SSH and
-   the app ports (80, 443, 53, 8083, 8096, 51820/udp) from the connected LAN
-   subnet, plus SSH, 80, 443, and 51820/udp from the Wireguard tunnel
-   (`10.0.0.0/24`).
+   the app ports (67/udp, 80, 443, 53, 8083, 8096, 51820/udp) from the
+   connected LAN subnet, plus SSH, 80, 443, and 51820/udp from the Wireguard
+   tunnel (`10.0.0.0/24`). DHCP (`67/udp`) is allowed from anywhere —
+   DHCPDISCOVER arrives from 0.0.0.0 to the broadcast address, so it cannot
+   be source-scoped. It also disables systemd-resolved's stub listener
+   (freeing port 53 for the host-networked Pi-hole).
 1. Hardens SSH to public-key-only auth (no root login). If your user's
    `authorized_keys` has no keys yet, provisioning prompts for them first —
    paste one public key per line (on the client: `ssh-keygen`, then the
@@ -149,11 +249,19 @@ default), then:
    Cloudflare API token (input hidden, file written root-only) and runs
    [local/scripts/issue-initial-cert.sh](local/scripts/issue-initial-cert.sh).
    Leave the prompt blank to skip issuance and do it later.
+1. Makes the host static: writes `/etc/netplan/99-homelab.yaml` for the
+   active LAN interface (`HOMELAB_IP`, the detected gateway, DNS
+   `1.1.1.1`), optionally configures the diagnostic WiFi interface, and
+   applies it — after all other interactive steps, since a changed address
+   drops remote SSH sessions. Skipped when the interface already holds
+   `HOMELAB_IP` statically.
 1. Starts the Compose stack (`docker compose up -d`).
 
-After provisioning, the one remaining manual step is pointing your router's
-DHCP DNS at the home node's `HOMELAB_IP` so LAN clients use Pi-hole (see "Local
-DNS (Pi-hole)" above).
+After provisioning, the one remaining manual step is disabling the router's
+DHCP server so Pi-hole is the LAN's only one (see "Switching the LAN to
+Pi-hole DHCP" above) — the static netplan is part of provisioning itself. On
+an already-switched network, provisioning brings up the full DNS + DHCP
+stack directly.
 
 ## TLS Cert Workflow (Docker)
 

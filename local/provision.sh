@@ -13,6 +13,10 @@ set -euo pipefail
 #   - Starts the Compose stack
 #   - SSH public-key bootstrap and key-only auth, LAN-scoped firewall
 #     access, and automatic OS/container updates
+#   - systemd-resolved stub disabled (frees :53 for the host-networked
+#     Pi-hole) and DHCP (udp/67) allowed through the firewall
+#   - Static networking via /etc/netplan/99-homelab.yaml (the host cannot
+#     lease from Pi-hole's DHCP; applied after all interactive steps)
 #
 # Run as root (from the local/ directory):
 #   sudo ./provision.sh
@@ -227,12 +231,13 @@ log "Allowing SSH from $LAN_CIDR and $WG_CIDR"
 ufw allow from "$LAN_CIDR" to any port 22 proto tcp
 ufw allow from "$WG_CIDR" to any port 22 proto tcp
 
-# App ports, reachable from the LAN. Docker publishes ports via iptables,
-# which bypasses UFW's INPUT chain, so these rules are belt and braces — but
-# they keep the policy honest if Docker's iptables handling ever changes.
-# The app ports are bound to HOMELAB_IP in compose.yml, so the tunnel can't
-# reach them; only the all-interfaces ports (22, 80, 443, 51820/udp) get
-# tunnel rules.
+# App ports, reachable from the LAN. Jellyfin's ports are Docker-published
+# (bound to HOMELAB_IP; Docker's iptables handling bypasses UFW's INPUT
+# chain, so those rules are belt and braces). Pi-hole runs host-networked
+# (it is the LAN's DHCP server, and DHCP can't traverse the bridge), so
+# UFW is the real gate for 53, 67, and 8083. The app ports stay bound to
+# HOMELAB_IP in compose.yml, so the tunnel can't reach them; only the
+# all-interfaces ports (22, 80, 443, 51820/udp) get tunnel rules.
 log "Allowing app ports from $LAN_CIDR"
 for port in 80 443 8096 8083; do
   ufw allow from "$LAN_CIDR" to any port "$port" proto tcp
@@ -240,6 +245,21 @@ done
 ufw allow from "$LAN_CIDR" to any port 53 proto tcp
 ufw allow from "$LAN_CIDR" to any port 53 proto udp
 ufw allow from "$LAN_CIDR" to any port 51820 proto udp
+
+# DHCP: Pi-hole (host-networked) listens on udp/67. DHCPDISCOVER packets
+# arrive from 0.0.0.0 to the broadcast address, so this cannot be
+# source-scoped — DHCP is a broadcast protocol by design.
+log "Allowing DHCP (udp/67) — broadcast protocol, not source-scopable"
+ufw allow 67/udp
+
+# nginx (on a Docker bridge network) proxies the Pi-hole web UI on the
+# host at http://$HOMELAB_IP:8083. Container-to-host traffic hits UFW's
+# INPUT chain, so the bridge ranges need that port. Docker's default
+# address pools live in 172.16.0.0/12 and 192.168.0.0/16.
+log "Allowing Pi-hole web UI (8083) from Docker bridge ranges"
+ufw allow from 172.16.0.0/12 to any port 8083 proto tcp
+ufw allow from 192.168.0.0/16 to any port 8083 proto tcp
+
 log "Allowing tunnel access to 80, 443, 51820/udp from $WG_CIDR"
 ufw allow from "$WG_CIDR" to any port 80 proto tcp
 ufw allow from "$WG_CIDR" to any port 443 proto tcp
@@ -301,6 +321,20 @@ for rule in \
   iptables -C DOCKER-USER $rule 2>/dev/null || iptables -I DOCKER-USER $rule
 done
 netfilter-persistent save
+
+# ------------------------------------------------------ systemd-resolved --
+# The host-networked Pi-hole binds the host's port 53, which collides with
+# systemd-resolved's stub listener on 127.0.0.53:53. Disable the stub and
+# point /etc/resolv.conf at the real upstreams (the netplan runbook sets
+# 1.1.1.1; until then, whatever DHCP provided carries over). Idempotent.
+log "Disabling systemd-resolved's stub listener (frees port 53)"
+install -d -m 0755 /etc/systemd/resolved.conf.d
+tee /etc/systemd/resolved.conf.d/90-homelab.conf > /dev/null <<'EOF'
+[Resolve]
+DNSStubListener=no
+EOF
+ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+systemctl restart systemd-resolved
 
 # --------------------------------------------------- Automatic updates ----
 log "Enabling daily unattended upgrades"
@@ -385,6 +419,229 @@ else
   fi
 fi
 
+# -------------------------------------------------------- Static netplan --
+# Pi-hole is the LAN's DHCP server, so the home node cannot lease its own
+# address — it must be statically configured. This writes
+# /etc/netplan/99-homelab.yaml for the active LAN interface (and,
+# optionally, the diagnostic WiFi interface) and applies it. It runs after
+# every other interactive step on purpose: changing the host's address
+# drops any remote SSH session, and no prompt may follow it.
+log "Configuring static networking (netplan)"
+
+if ! command -v netplan >/dev/null 2>&1; then
+  echo "ERROR: netplan is not installed; set the host's static IP manually" >&2
+  echo "       (see the readme's 'Switching the LAN to Pi-hole DHCP' section)." >&2
+  exit 1
+fi
+
+# Lexically last among netplan globs, so it wins over installer/cloud-init
+# definitions for the same interface.
+NETPLAN_FILE="/etc/netplan/99-homelab.yaml"
+
+np_restore() {
+  if [ -n "${NP_BACKUP:-}" ]; then
+    ( umask 077; printf '%s\n' "$NP_BACKUP" > "$NETPLAN_FILE" )
+  else
+    rm -f "$NETPLAN_FILE"
+  fi
+}
+
+if ! NP_ROUTE="$(ip -4 route get 1.1.1.1 2>/dev/null)"; then
+  echo "ERROR: unable to determine the active LAN route for netplan." >&2
+  exit 1
+fi
+NP_IFACE="$(awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}' <<< "$NP_ROUTE")"
+NP_GATEWAY="$(awk '{for (i = 1; i <= NF; i++) if ($i == "via") {print $(i + 1); exit}}' <<< "$NP_ROUTE")"
+NP_CURRENT_IP="$(awk '{for (i = 1; i <= NF; i++) if ($i == "src") {print $(i + 1); exit}}' <<< "$NP_ROUTE")"
+if [ -z "$NP_IFACE" ] || [ -z "$NP_GATEWAY" ] || [ -z "$NP_CURRENT_IP" ]; then
+  echo "ERROR: unable to determine the LAN interface, gateway, and address." >&2
+  exit 1
+fi
+NP_PREFIX="$(ip -4 addr show dev "$NP_IFACE" |
+  awk -v ip="$NP_CURRENT_IP" '$1 == "inet" && index($2, ip "/") == 1 {print $2; exit}')"
+NP_PREFIX="${NP_PREFIX##*/}"
+NP_PREFIX="${NP_PREFIX:-24}"
+NP_DYNAMIC=no
+if ip -4 addr show dev "$NP_IFACE" | grep -q 'dynamic'; then
+  NP_DYNAMIC=yes
+fi
+NP_PRIMARY_WIFI=no
+case "$NP_IFACE" in wl*) NP_PRIMARY_WIFI=yes ;; esac
+
+# Already static (via this script or hand-rolled) and holding HOMELAB_IP.
+if [ "$NP_CURRENT_IP" = "$HOMELAB_IP" ] && [ "$NP_DYNAMIC" = "no" ]; then
+  if [ -f "$NETPLAN_FILE" ]; then
+    log "Static netplan already active for $NP_IFACE ($HOMELAB_IP); skipping"
+  else
+    log "$NP_IFACE already holds $HOMELAB_IP statically; leaving networking alone"
+  fi
+else
+  if [ "$NP_CURRENT_IP" != "$HOMELAB_IP" ]; then
+    echo "The host currently uses $NP_CURRENT_IP on $NP_IFACE, but the stack"
+    echo "binds to $HOMELAB_IP (HOMELAB_IP in local/.env). Switching changes"
+    echo "the host's address: an SSH session will drop — reconnect to"
+    echo "$HOMELAB_IP after provisioning completes."
+    read -r -p "Make $NP_IFACE static at $HOMELAB_IP now? [y/N] " NP_ANSWER || NP_ANSWER=""
+    case "${NP_ANSWER,,}" in
+      y | yes) ;;
+      *)
+        echo "ERROR: without $HOMELAB_IP on the host, the app ports cannot" >&2
+        echo "       bind. Fix HOMELAB_IP in local/.env or the interface," >&2
+        echo "       then re-run provision.sh." >&2
+        exit 1
+        ;;
+    esac
+  fi
+
+  # ---- WiFi configuration (diagnostic interface; optional) ----
+  WIFI_BLOCK=""
+  if [ -f "$NETPLAN_FILE" ] && sed -n '/^  wifis:/,$p' "$NETPLAN_FILE" | grep -q '^  wifis:'; then
+    read -r -p "Keep the existing WiFi configuration from $NETPLAN_FILE? [Y/n] " NP_ANSWER || NP_ANSWER=""
+    case "${NP_ANSWER,,}" in
+      n | no) ;;
+      *) WIFI_BLOCK="$(sed -n '/^  wifis:/,$p' "$NETPLAN_FILE")" ;;
+    esac
+  fi
+
+  NP_WIFI_WANTED=no
+  if [ -z "$WIFI_BLOCK" ]; then
+    if [ "$NP_PRIMARY_WIFI" = "yes" ]; then
+      # The active interface IS WiFi (e.g. provisioned from the fallback
+      # link); it needs its static config here too, so no opt-out.
+      NP_WIFI_WANTED=yes
+    else
+      read -r -p "Configure the diagnostic WiFi interface as well? [y/N] " NP_ANSWER || NP_ANSWER=""
+      case "${NP_ANSWER,,}" in
+        y | yes) NP_WIFI_WANTED=yes ;;
+      esac
+    fi
+  fi
+
+  if [ "$NP_WIFI_WANTED" = "yes" ]; then
+    if [ "$NP_PRIMARY_WIFI" = "yes" ]; then
+      WIFI_IFACE="$NP_IFACE"
+    else
+      WIFI_IFACES=()
+      while IFS= read -r np_dev; do WIFI_IFACES+=("$np_dev"); done \
+        < <(find /sys/class/net -maxdepth 1 -name 'wl*' -printf '%f\n' 2>/dev/null | sort)
+      if [ "${#WIFI_IFACES[@]}" -eq 0 ]; then
+        echo "  No WiFi interfaces found; skipping WiFi."
+        NP_WIFI_WANTED=no
+      elif [ "${#WIFI_IFACES[@]}" -eq 1 ]; then
+        WIFI_IFACE="${WIFI_IFACES[0]}"
+      else
+        echo "  Multiple WiFi interfaces: ${WIFI_IFACES[*]}"
+        while :; do
+          read -r -p "WiFi interface to configure: " WIFI_IFACE \
+            || { echo; echo "ERROR: input closed." >&2; exit 1; }
+          for np_w in "${WIFI_IFACES[@]}"; do
+            [ "$np_w" = "$WIFI_IFACE" ] && break 2
+          done
+          echo "  Not one of: ${WIFI_IFACES[*]}"
+        done
+      fi
+    fi
+  fi
+
+  if [ "$NP_WIFI_WANTED" = "yes" ]; then
+    while :; do
+      read -r -p "WiFi network SSID: " WIFI_SSID \
+        || { echo; echo "ERROR: input closed." >&2; exit 1; }
+      [ -n "$WIFI_SSID" ] && break
+      echo "  The SSID is required."
+    done
+    read -rs -p "WiFi password (input hidden): " WIFI_PASS \
+      || { echo; echo "ERROR: input closed." >&2; exit 1; }
+    echo
+    WIFI_IP_DEFAULT="${HOMELAB_IP%.*}.$(( ${HOMELAB_IP##*.} + 1 ))"
+    if [ "${WIFI_IP_DEFAULT##*.}" -ge 255 ]; then WIFI_IP_DEFAULT=""; fi
+    while :; do
+      if [ -n "$WIFI_IP_DEFAULT" ]; then
+        read -r -p "WiFi static address [$WIFI_IP_DEFAULT]: " WIFI_IP || WIFI_IP=""
+        WIFI_IP="${WIFI_IP:-$WIFI_IP_DEFAULT}"
+      else
+        read -r -p "WiFi static address: " WIFI_IP \
+          || { echo; echo "ERROR: input closed." >&2; exit 1; }
+      fi
+      [ -n "$WIFI_IP" ] && break
+      echo "  An address is required."
+    done
+    esc_ssid="${WIFI_SSID//\\/\\\\}"
+    esc_ssid="${esc_ssid//\"/\\\"}"
+    esc_pass="${WIFI_PASS//\\/\\\\}"
+    esc_pass="${esc_pass//\"/\\\"}"
+    WIFI_BLOCK="$(
+      printf '  wifis:\n'
+      printf '    %s:\n' "$WIFI_IFACE"
+      printf '      dhcp4: false\n'
+      printf '      addresses: [%s/24]\n' "$WIFI_IP"
+      printf '      routes:\n'
+      if [ "$NP_PRIMARY_WIFI" = "yes" ]; then
+        printf '        - {to: default, via: %s}\n' "$NP_GATEWAY"
+      else
+        printf '        # Higher metric: WiFi is the diagnostic fallback, not the primary.\n'
+        printf '        - {to: default, via: %s, metric: 200}\n' "$NP_GATEWAY"
+      fi
+      printf '      nameservers:\n'
+      printf '        addresses: [1.1.1.1]\n'
+      printf '      access-points:\n'
+      printf '        "%s":\n' "$esc_ssid"
+      printf '          password: "%s"\n' "$esc_pass"
+    )"
+  fi
+
+  NP_NEW="$(
+    printf 'network:\n  version: 2\n'
+    if [ "$NP_PRIMARY_WIFI" = "no" ]; then
+      printf '  ethernets:\n'
+      printf '    %s:\n' "$NP_IFACE"
+      printf '      dhcp4: false\n'
+      printf '      addresses: [%s/%s]\n' "$HOMELAB_IP" "$NP_PREFIX"
+      printf '      routes:\n'
+      printf '        - {to: default, via: %s}\n' "$NP_GATEWAY"
+      printf '      nameservers:\n'
+      printf '        addresses: [1.1.1.1]\n'
+    fi
+    printf '%s' "$WIFI_BLOCK"
+  )"
+
+  # ---- write, validate, apply ----
+  NP_BACKUP=""
+  if [ -f "$NETPLAN_FILE" ]; then NP_BACKUP="$(cat "$NETPLAN_FILE")"; fi
+  ( umask 077; printf '%s\n' "$NP_NEW" > "$NETPLAN_FILE" )
+  chmod 600 "$NETPLAN_FILE"
+
+  if ! netplan generate; then
+    echo "ERROR: netplan rejected the new configuration; restoring the old one." >&2
+    np_restore
+    exit 1
+  fi
+
+  if [ "$NP_CURRENT_IP" = "$HOMELAB_IP" ]; then
+    echo "Applying with 'netplan try': press ENTER within 120 seconds if your"
+    echo "session still works; otherwise the change rolls back automatically."
+    if ! netplan try --timeout 120; then
+      echo "ERROR: netplan try failed or was rolled back; restoring the" >&2
+      echo "       previous configuration." >&2
+      np_restore
+      netplan apply
+      exit 1
+    fi
+  else
+    log "Applying netplan ($NP_IFACE: $NP_CURRENT_IP -> $HOMELAB_IP)"
+    netplan apply
+    sleep 3
+    if ! ip -4 addr show dev "$NP_IFACE" | grep -qw "$HOMELAB_IP"; then
+      echo "ERROR: $HOMELAB_IP is not present on $NP_IFACE after applying;" >&2
+      echo "       rolling back to the previous configuration." >&2
+      np_restore
+      netplan apply
+      exit 1
+    fi
+    log "Static address applied; remote sessions reconnect to $HOMELAB_IP"
+  fi
+fi
+
 # --------------------------------------------------------- Start the stack --
 log "Starting the Compose stack"
 (cd "$LOCAL_DIR" && docker compose up -d)
@@ -394,5 +651,6 @@ echo "  - Stack: docker compose ps"
 echo "  - Renewal timer: systemctl list-timers certbot-renew.timer"
 echo "  - Compose update timer: systemctl list-timers homelab-compose-update.timer"
 echo "  - Backups: systemctl list-timers homelab-backup.timer"
-echo "  - Next: point your router's DHCP DNS at $HOMELAB_IP (see readme 'Local DNS')"
+echo "  - Next: disable the router's DHCP server so Pi-hole is the LAN's only"
+echo "    one (see readme 'Switching the LAN to Pi-hole DHCP')."
 echo "  - If you were added to the docker group, log out and back in first."

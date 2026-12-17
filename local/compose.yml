@@ -37,8 +37,11 @@ services:
       - ./nginx/templates:/etc/nginx/templates:ro
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN in local/.env}
+      # Pi-hole is host-networked, so nginx (on the Docker bridge) reaches
+      # its web UI via the home node's LAN address, not a container name.
+      HOMELAB_IP: ${HOMELAB_IP:?set HOMELAB_IP in local/.env}
       # Preserve Nginx runtime variables such as $host during template rendering.
-      NGINX_ENVSUBST_FILTER: '^(DOMAIN)$'
+      NGINX_ENVSUBST_FILTER: '^(DOMAIN|HOMELAB_IP)$'
   certbot:
     image: certbot/dns-cloudflare:latest
     container_name: certbot
@@ -55,15 +58,27 @@ services:
     image: pihole/pihole:latest
     container_name: pihole
     restart: unless-stopped
-    ports:
-      - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:53:53/tcp"
-      - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:53:53/udp"
-      - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:8083:80/tcp"
+    # Host networking: Pi-hole is the LAN's DNS *and DHCP* server, and DHCP
+    # is broadcast-based — it cannot traverse Docker's bridge NAT. On the
+    # host's network stack, UFW scopes what is reachable (53, 67, 8083 from
+    # the LAN; 8083 also from Docker's bridge ranges for the nginx proxy).
+    network_mode: host
     environment:
       TZ: ${TZ:-America/Chicago}
       FTLCONF_webserver_api_password: ${PIHOLE_PASSWORD:?set PIHOLE_PASSWORD in local/.env}
+      # No published ports in host mode; the web UI binds the host directly.
+      FTLCONF_webserver_port: "8083"
       FTLCONF_dns_listeningMode: ALL
       FTLCONF_dns_upstreams: 9.9.9.9
+      # The LAN's DHCP server. See the readme's "Switching the LAN to
+      # Pi-hole DHCP" runbook (host netplan statics + router DHCP off
+      # BEFORE bringing this up). Defaults suit 192.168.1.0/24 with the
+      # router at .254; override in local/.env.
+      FTLCONF_dhcp_active: "true"
+      FTLCONF_dhcp_start: ${PIHOLE_DHCP_START:-192.168.1.100}
+      FTLCONF_dhcp_end: ${PIHOLE_DHCP_END:-192.168.1.200}
+      FTLCONF_dhcp_router: ${PIHOLE_DHCP_ROUTER:-192.168.1.254}
+      FTLCONF_dhcp_leasetime: ${PIHOLE_DHCP_LEASETIME:-24}
       # Compose owns app host records; this Pi-hole setting is read-only in its UI.
       FTLCONF_dns_hosts: |-
         ${HOMELAB_IP:?set HOMELAB_IP in local/.env} dns.${DOMAIN:?set DOMAIN in local/.env}
