@@ -234,6 +234,11 @@ default), then:
    re-running provision.sh after adding keys completes the hardening.
 1. Installs Docker Engine and the compose plugin and adds your user to the
    `docker` group (takes effect on next login).
+1. Installs `homelab-docker-user.service`, which scopes Docker-published
+   ports to the LAN and Wireguard tunnel via `DOCKER-USER` iptables rules
+   (Docker's port publishing bypasses UFW's INPUT chain) and reapplies
+   them after each boot — iptables-persistent can't be used for this
+   because it conflicts with ufw on current Ubuntu.
 1. Creates the host directories the compose stack bind-mounts
    (`/etc/letsencrypt`, `$JELLYFIN_MEDIA_DIR/{music,movies,tv}`).
 1. Installs `certbot-renew.timer` (via
@@ -350,6 +355,9 @@ the machine boots:
 
 * The Docker Engine packages installed by the provisioning script enable
   `docker.service` by default on Ubuntu, so the daemon comes up at boot.
+* `homelab-docker-user.service` runs after `docker.service` and reapplies
+  the `DOCKER-USER` rules that scope Docker-published ports to the LAN and
+  Wireguard tunnel — kernel iptables rules don't survive reboots.
 * Every long-running service in [local/compose.yml](local/compose.yml)
   (jellyfin, wireguard, nginx, pihole) uses `restart: unless-stopped`, so the
   daemon restarts containers that were running before shutdown. No

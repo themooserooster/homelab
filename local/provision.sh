@@ -299,29 +299,6 @@ ufw default deny incoming
 ufw default allow outgoing
 ufw --force enable
 
-# Docker publishes ports via iptables (DOCKER chain), which is evaluated
-# before UFW's INPUT chain — so `ufw default deny incoming` does NOT block
-# Docker-published ports. Bind app ports to HOMELAB_IP in compose.yml (done)
-# and add explicit DOCKER-USER rules so the tunnel/LAN scoping is enforced
-# even for Docker-published ports.
-log "Installing DOCKER-USER iptables rules for LAN/tunnel scoping"
-# noninteractive: otherwise iptables-persistent pauses the script on a
-# debconf prompt asking whether to save the current rules; the explicit
-# netfilter-persistent save below makes that choice irrelevant anyway.
-DEBIAN_FRONTEND=noninteractive apt-get install -y iptables-persistent
-# Allow established/related, loopback, LAN, and tunnel; drop the rest.
-# Docker's DOCKER-USER chain is jumped to before DOCKER, so this gates all
-# Docker-published ports.
-for rule in \
-  "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN" \
-  "-i lo -j RETURN" \
-  "-s $LAN_CIDR -j RETURN" \
-  "-s $WG_CIDR -j RETURN" \
-  "-j DROP"; do
-  iptables -C DOCKER-USER $rule 2>/dev/null || iptables -I DOCKER-USER $rule
-done
-netfilter-persistent save
-
 # ------------------------------------------------------ systemd-resolved --
 # The host-networked Pi-hole binds the host's port 53, which collides with
 # systemd-resolved's stub listener on 127.0.0.53:53. Disable the stub and
@@ -368,6 +345,19 @@ if ! id -nG "$INVOKING_USER" | grep -qw docker; then
   log "Adding $INVOKING_USER to the docker group (takes effect on next login)"
   usermod -aG docker "$INVOKING_USER"
 fi
+
+# ------------------------------------------- Docker port scoping ----------
+# Docker publishes ports via iptables (DOCKER chain), which is evaluated
+# before UFW's INPUT chain — so `ufw default deny incoming` does NOT block
+# Docker-published ports. Bind app ports to HOMELAB_IP in compose.yml
+# (done) and add DOCKER-USER rules so the LAN/tunnel scoping is enforced
+# for them too. This runs AFTER Docker is installed (the DOCKER-USER
+# chain comes from the Docker daemon; the rules script creates it early
+# if the daemon isn't up — dockerd adopts an existing chain), and a
+# systemd unit reapplies the rules after every boot. iptables-persistent
+# cannot be used for this: on current Ubuntu it conflicts with ufw.
+log "Installing DOCKER-USER iptables rules for LAN/tunnel scoping"
+"$SCRIPT_DIR/scripts/install-docker-user-rules.sh" "$LAN_CIDR" "$WG_CIDR"
 
 # ---------------------------------------------------- Host directories ----
 log "Creating host directories for bind mounts"
