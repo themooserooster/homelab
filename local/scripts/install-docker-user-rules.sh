@@ -50,6 +50,12 @@ WantedBy=multi-user.target
 EOF
 
 $SUDO systemctl daemon-reload
-$SUDO systemctl enable --now homelab-docker-user.service
+$SUDO systemctl enable homelab-docker-user.service
+# A oneshot with RemainAfterExit stays "active (exited)" after its first
+# run, so `enable --now` would never re-trigger it on later provisioning
+# runs. Restart always re-runs ExecStart: the rules script is idempotent
+# (flush-and-rebuild on drift), so this converges the chain to the
+# current rule set.
+$SUDO systemctl restart homelab-docker-user.service
 
 echo "Installed homelab-docker-user.service (reapplies DOCKER-USER rules after docker at boot)."
