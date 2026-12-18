@@ -51,6 +51,8 @@ tool and the full recovery playbook for that case.
   container is host-networked; UFW scopes access to the LAN)
 * DHCP: `67/udp` — DHCP is broadcast-based and cannot traverse Docker's
   bridge NAT, which is why the container runs with `network_mode: host`
+  and `cap_add: NET_ADMIN` (dnsmasq's DHCP needs it for ARP injection;
+  without it, neither DHCP nor DNS start)
 * Web UI: `https://dns.$DOMAIN/admin` from LAN clients using Pi-hole for DNS
   (after the wildcard certificate is issued and Nginx is running)
 * Direct access from the LAN: `http://<HOMELAB_IP>:8083/admin`

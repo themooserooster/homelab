@@ -63,6 +63,13 @@ services:
     # host's network stack, UFW scopes what is reachable (53, 67, 8083 from
     # the LAN; 8083 also from Docker's bridge ranges for the nginx proxy).
     network_mode: host
+    # DHCP needs NET_ADMIN: dnsmasq answers address-less clients via ARP
+    # injection, and without the capability it refuses to start its DHCP
+    # server (dragging DNS down with it — the container then serves
+    # nothing and reports unhealthy). NET_RAW covers the raw ARP packets.
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
     environment:
       TZ: ${TZ:-America/Chicago}
       FTLCONF_webserver_api_password: ${PIHOLE_PASSWORD:?set PIHOLE_PASSWORD in local/.env}
