@@ -351,11 +351,13 @@ fi
 # before UFW's INPUT chain — so `ufw default deny incoming` does NOT block
 # Docker-published ports. Bind app ports to HOMELAB_IP in compose.yml
 # (done) and add DOCKER-USER rules so the LAN/tunnel scoping is enforced
-# for them too. This runs AFTER Docker is installed (the DOCKER-USER
-# chain comes from the Docker daemon; the rules script creates it early
-# if the daemon isn't up — dockerd adopts an existing chain), and a
-# systemd unit reapplies the rules after every boot. iptables-persistent
-# cannot be used for this: on current Ubuntu it conflicts with ufw.
+# for inbound connections, while container egress (certbot, Jellyfin
+# metadata, container-to-container) stays allowed — see
+# scripts/docker-user-rules.sh. This runs AFTER Docker is installed (the
+# DOCKER-USER chain comes from the Docker daemon; the rules script
+# creates it early if the daemon isn't up — dockerd adopts an existing
+# chain), and a systemd unit reapplies the rules after every boot.
+# iptables-persistent cannot be used for this: it conflicts with ufw.
 log "Installing DOCKER-USER iptables rules for LAN/tunnel scoping"
 "$SCRIPT_DIR/scripts/install-docker-user-rules.sh" "$LAN_CIDR" "$WG_CIDR"
 

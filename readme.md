@@ -238,7 +238,9 @@ default), then:
    ports to the LAN and Wireguard tunnel via `DOCKER-USER` iptables rules
    (Docker's port publishing bypasses UFW's INPUT chain) and reapplies
    them after each boot — iptables-persistent can't be used for this
-   because it conflicts with ufw on current Ubuntu.
+   because it conflicts with ufw on current Ubuntu. Container egress
+   (certbot, Jellyfin metadata, container-to-container) stays allowed;
+   only new inbound connections from beyond the LAN/tunnel are dropped.
 1. Creates the host directories the compose stack bind-mounts
    (`/etc/letsencrypt`, `$JELLYFIN_MEDIA_DIR/{music,movies,tv}`).
 1. Installs `certbot-renew.timer` (via
