@@ -1,0 +1,18 @@
+# Wireguard config for the edge node (10.0.0.2/24).
+# vps/provision.sh generates this file with real keys on first run.
+# wg0.conf is gitignored — never commit it.
+#
+# The edge node is the Wireguard server: it listens on the VPS's public IP
+# and the home node dials in with PersistentKeepalive. The edge learns the
+# home node's public endpoint from those keepalives, so no Endpoint is
+# needed in the peer block below.
+
+[Interface]
+PrivateKey = <edge_private_key>
+Address = 10.0.0.2/24
+ListenPort = 51820
+
+[Peer]
+# The home node's public key (from `docker exec wireguard wg show wg0 public-key`).
+PublicKey = <home_node_public_key>
+AllowedIPs = 10.0.0.1/32

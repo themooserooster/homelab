@@ -1,22 +1,31 @@
+# Images are pinned by digest. To update, bump the digest, commit, and recreate.
 services:
-  nginx:
-    image: nginx:latest
-    container_name: nginx
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf
-      - /mnt/nginx/certs:/etc/nginx/certs
   wireguard:
-    image: linuxserver/wireguard:latest
+    image: lscr.io/linuxserver/wireguard@sha256:86067540fddbd991baa16ddb21ece0f51af2fad829ab2221c443d3e6b243bff3
     container_name: wireguard
     restart: unless-stopped
+    # Host networking places wg0 on the VPS host, so the edge Nginx
+    # container (also host-networked) can route 10.0.0.1 through the tunnel.
+    network_mode: host
     cap_add:
       - NET_ADMIN
       - SYS_MODULE
-    ports:
-      - "51820:51820/udp"
+    environment:
+      # Dedicated non-login service user (edgewg, UID/GID 911) owns the
+      # tunnel keys — not UID 1000, which is the first human account created.
+      - PUID=${PUID:-911}
+      - PGID=${PGID:-911}
+      - TZ=${TZ:-Etc/UTC}
     volumes:
-      - /path/to/config:/config
+      # linuxserver/wireguard loads every *.conf under /config/wg_confs
+      # (vps/wireguard/wg0.conf on the host).
+      - ./wireguard:/config/wg_confs
+  nginx:
+    image: nginx@sha256:3365b0811db5367912f2591c660ec6b4ec3795f3a9e02f675104d1bd25bbb652
+    container_name: nginx
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - wireguard
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro

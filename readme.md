@@ -8,9 +8,9 @@ The homelab itself should use as "vanilla" an open source tech stack as possible
 
 * Two nodes:
   1. The "home" node located on premises in the house, which hosts all the applications in docker containers, creates and updates the HTTPS/SSL certs in a host level cron job, and serves local DNS and DHCP on the home network so all home network traffic going to hosted applications doesn't have to leave the home network and consume edge node bandwidth. All hosted applications will be at `https://<app>.$DOMAIN` (see `DOMAIN` in `local/.env`).
-  2. The "edge" node, a lightweight VPS in a major cloud provider (DigitalOcean) that forwards network traffic to the "home" node for it to handle. The edge node should not use or rely on a VPN connection between clients and the edge node. The edge node leverages all the security features of the cloud provider.
-* A Wireguard VPN connecting the two nodes. The edge node should forward all legitimate traffic to the home node via the Wireguard VPN connection.
-  * I don't have an opinion on how the two nodes should establish the wireguard.
+  2. The "edge" node, a lightweight VPS in a major cloud provider (DigitalOcean) that forwards network traffic to the "home" node for it to handle. The edge node should not use or rely on a VPN connection between clients and the edge node. The edge node leverages all the security features of the cloud provider. It runs Nginx as a raw TCP/TLS passthrough (`stream`) for ports 80 and 443 — TLS terminates on the home node, so certificates and private keys never leave the house.
+* A Wireguard VPN connecting the two nodes (`10.0.0.0/24`). The edge node (`10.0.0.2`) is the Wireguard server on its static public IP; the home node (`10.0.0.1`) dials out to it with `PersistentKeepalive`, so no WAN port forwarding or DDNS is needed at home.
+  * Traffic path: client → edge Nginx `:80/:443` → Wireguard `10.0.0.1:80/:443` → home Nginx → app containers.
 
 ## Architecture
 
@@ -193,7 +193,13 @@ below):
 
 The only other place to update is the local DNS records you add in the
 Pi-hole UI. TLS certs are issued via the Cloudflare API (see "TLS Cert
-Workflow" below), so no manual DNS records are needed for cert issuance.
+Workflow" below), so no manual DNS records are needed for cert issuance —
+but public DNS records for internet-facing apps (e.g. `jellyfin.$DOMAIN`)
+do need to point at the edge VPS's public IP for access from outside the
+LAN. Leave them DNS-only (grey cloud) unless you intentionally want
+Cloudflare proxying HTTPS for you. Keep `dns.$DOMAIN` (the Pi-hole admin UI)
+out of public DNS: it is served LAN-only by the home Nginx config, which
+denies tunnel clients and accepts only the home LAN subnet.
 
 ## Provisioning the home node
 
@@ -271,6 +277,104 @@ DHCP server so Pi-hole is the LAN's only one (see "Switching the LAN to
 Pi-hole DHCP" above) — the static netplan is part of provisioning itself. On
 an already-switched network, provisioning brings up the full DNS + DHCP
 stack directly.
+
+## Provisioning the edge node
+
+The edge VPS is Ubuntu LTS with a public IPv4 address. Its firewall (the
+cloud provider's firewall and host UFW) must allow inbound `22/tcp`,
+`80/tcp`, `443/tcp`, and `51820/udp`. Everything else can stay closed.
+
+The edge stack lives in [vps/compose.yml](vps/compose.yml):
+
+* `wireguard` — `linuxserver/wireguard`, host-networked so `wg0`
+  (`10.0.0.2/24`) lives on the VPS host. Its only peer is the home node
+  (`10.0.0.1/32`).
+* `nginx` — host-networked, with [vps/nginx.conf](vps/nginx.conf) as the
+  full Nginx config. It runs a `stream` proxy and forwards raw TCP on 80 and
+  443 to `10.0.0.1:80` and `10.0.0.1:443` through the tunnel. It holds no
+  certificates or secrets. HTTPS is SNI-filtered by an allowlist in
+  `vps/nginx.conf` (currently `jellyfin.$DOMAIN`); other names — including
+  `dns.$DOMAIN` — are rejected at the edge. Add new internet-facing apps to
+  that map explicitly.
+
+Provision the VPS:
+
+1. On the **home node**, get its Wireguard public key (the local stack must
+   already be running):
+
+   ```bash
+   docker exec wireguard wg show wg0 public-key
+   ```
+
+   If Wireguard isn't running yet, derive it from the private key in
+   `local/wireguard/wg0.conf` with `wg pubkey`.
+
+2. On the **edge VPS**, clone the repo to `/opt/homelab` and run the
+   provisioning script as root:
+
+   ```bash
+   git clone git@github.com:themooserooster/homelab.git /opt/homelab
+   cd /opt/homelab/vps
+   sudo ./provision.sh
+   ```
+
+   [vps/provision.sh](vps/provision.sh) is idempotent. On first run it
+   installs Docker and Wireguard tools, hardens SSH to key-only auth (adding
+   your keys first if needed), enables UFW for `22/tcp`, `80/tcp`, `443/tcp`,
+   and `51820/udp`, configures fail2ban for SSH and Docker log rotation,
+   enables unattended OS upgrades, creates the `edgewg` service user for the
+   tunnel keys, generates the edge keypair plus `vps/wireguard/wg0.conf`
+   (service-user-only, gitignored), and starts the stack. It prompts for the
+   home node's public key from step 1 and then prints the matching home-node
+   peer block. For unattended runs pass `HOME_WG_PUBLIC_KEY` and optionally
+   `EDGE_PUBLIC_IP` in the environment.
+
+3. On the **home node**, add the peer block printed by the script to
+   `local/wireguard/wg0.conf` (see
+   [local/wireguard/wg0.conf.example](local/wireguard/wg0.conf.example)):
+
+   ```ini
+   [Peer]
+   PublicKey = <edge_vps_public_key>
+   AllowedIPs = 10.0.0.2/32
+   Endpoint = <edge_vps_public_ip>:51820
+   PersistentKeepalive = 25
+   ```
+
+   The local `[Interface]` must have `Address = 10.0.0.1/24` and its own
+   `PrivateKey`. The local Wireguard container runs host-networked
+   (`network_mode: host`) so `wg0` is on the home node and tunnel traffic can
+   reach Nginx's published 80/443 ports; the tunnel CIDR is already allowed
+   through UFW and the `DOCKER-USER` rules by `provision.sh`. Apply the
+   change:
+
+   ```bash
+   cd /opt/homelab/local
+   docker compose up -d wireguard
+   ```
+
+4. **DNS**: point the public app records (e.g. `jellyfin.$DOMAIN`) at the
+   edge VPS's public IP address. Do **not** publish `dns.$DOMAIN`: the
+   Pi-hole admin UI is LAN-only (the home Nginx template allows only the
+   local subnet and denies tunnel clients with 403).
+
+Verify:
+
+```bash
+# On the edge VPS — a recent handshake with the home node's endpoint:
+docker exec wireguard wg show
+
+# On the home node — the edge's tunnel address should answer:
+ping -c 3 10.0.0.2
+
+# From outside the LAN:
+curl -I https://jellyfin.$DOMAIN
+```
+
+Because the edge forwards TLS untouched, the home node's Nginx sees the
+tunnel address (`10.0.0.2`) as the client IP. If real client IPs matter
+later, add the PROXY protocol on the tunnel leg without changing how LAN
+clients connect.
 
 ## TLS Cert Workflow (Docker)
 
@@ -387,14 +491,20 @@ systemctl is-enabled docker
 
 ## Automatic container updates
 
+Container images in [local/compose.yml](local/compose.yml) and
+[vps/compose.yml](vps/compose.yml) are pinned by digest so a rebuild or
+redeploy cannot silently pull a different image. To update an image, bump
+its digest in the Compose file, commit, and apply it (the weekly timer will
+then pull the pinned digest and redeploy).
+
 `homelab-compose-update.timer` runs
 [local/scripts/update-compose-images.sh](local/scripts/update-compose-images.sh)
 weekly on Sunday at 04:00 local time (with up to a five-minute randomized
-delay). It pulls images for all Compose services, including the manual-only
-Certbot image, then redeploys the default-profile services without starting
-Certbot.
-An updated image can briefly interrupt the affected service; automatic
-rollback is not configured.
+delay). It pulls the pinned images for all Compose services, including the
+manual-only Certbot image, then redeploys the default-profile services
+without starting Certbot.
+A redeploy can briefly interrupt the affected service; automatic rollback is
+not configured.
 
 Check the next run and review the last run's logs with:
 

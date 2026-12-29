@@ -177,22 +177,31 @@ fi
 # Harden SSH: key-only auth, no root login. With no keys installed, keep
 # password auth rather than locking the user out; re-run provision.sh and add
 # a key to complete the hardening.
+#
+# OpenSSH uses the FIRST value it sees, and includes sshd_config.d/*.conf in
+# lexical order. Cloud-init ships 50-cloud-init.conf (often with
+# PasswordAuthentication yes), so this drop-in must sort before it: name it
+# 10-*, not 90-*, or cloud-init wins. Remove the old 90-homelab.conf name
+# from earlier versions of this script as well.
 log "Hardening SSH (key-only auth, no root login)"
 install -d -m 0755 /etc/ssh/sshd_config.d
+rm -f /etc/ssh/sshd_config.d/90-homelab.conf
 if has_keys; then
-  tee /etc/ssh/sshd_config.d/90-homelab.conf > /dev/null <<'EOF'
+  tee /etc/ssh/sshd_config.d/10-homelab.conf > /dev/null <<'EOF'
 PasswordAuthentication no
 PermitRootLogin no
 PubkeyAuthentication yes
 KbdInteractiveAuthentication no
+X11Forwarding no
 EOF
 else
   echo "WARNING: no public keys in $AUTH_KEYS — leaving password"
   echo "authentication enabled to avoid a lockout."
-  tee /etc/ssh/sshd_config.d/90-homelab.conf > /dev/null <<'EOF'
+  tee /etc/ssh/sshd_config.d/10-homelab.conf > /dev/null <<'EOF'
 PermitRootLogin no
 PubkeyAuthentication yes
 KbdInteractiveAuthentication no
+X11Forwarding no
 EOF
 fi
 sshd -t
@@ -338,6 +347,22 @@ https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_C
   apt-get update
   apt-get install -y docker-ce docker-ce-cli containerd.io \
     docker-buildx-plugin docker-compose-plugin
+fi
+
+# Bound Docker's json-file logs so a noisy container cannot fill the OS disk.
+if [ ! -f /etc/docker/daemon.json ]; then
+  log "Configuring Docker log rotation"
+  install -d -m 0755 /etc/docker
+  cat > /etc/docker/daemon.json <<'EOF'
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+EOF
+  systemctl restart docker
 fi
 
 # Run docker without sudo for the invoking user.

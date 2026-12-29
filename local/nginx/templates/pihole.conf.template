@@ -3,8 +3,22 @@ server {
   listen 443 ssl;
   server_name dns.${DOMAIN};
 
+  server_tokens off;
+
   ssl_certificate /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
   ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
+
+  add_header Strict-Transport-Security "max-age=31536000" always;
+  add_header X-Content-Type-Options "nosniff" always;
+  add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+  add_header X-Frame-Options "SAMEORIGIN" always;
+
+  # Pi-hole admin is LAN-only. Clients forwarded through the edge VPS arrive
+  # from the Wireguard tunnel (10.0.0.2) and are denied here, while home LAN
+  # clients (and localhost checks) are allowed.
+  allow 192.168.1.0/24;
+  allow 127.0.0.1;
+  deny all;
 
   location / {
     # Pi-hole is host-networked: reach it on the home node's LAN address.

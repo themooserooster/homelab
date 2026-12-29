@@ -7,5 +7,6 @@
 
 # Wireguard configs hold private keys — never commit them.
 local/wireguard/wg0.conf
+vps/wireguard/wg0.conf
 
 .fresh-cache

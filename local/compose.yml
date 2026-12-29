@@ -1,6 +1,8 @@
+# Images are pinned by digest. To update, bump the digest, commit, and run
+# the weekly update service (or `docker compose pull && docker compose up -d`).
 services:
   jellyfin:
-    image: jellyfin/jellyfin:latest
+    image: jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771
     container_name: jellyfin
     restart: unless-stopped
     ports:
@@ -14,25 +16,34 @@ services:
     environment:
       - JELLYFIN_PublishedServerUrl=https://jellyfin.${DOMAIN:?set DOMAIN in local/.env}
   wireguard:
-    image: linuxserver/wireguard:latest
+    image: lscr.io/linuxserver/wireguard@sha256:86067540fddbd991baa16ddb21ece0f51af2fad829ab2221c443d3e6b243bff3
     container_name: wireguard
     restart: unless-stopped
+    # Host networking puts wg0 (10.0.0.1/24) on the home node itself, so
+    # traffic forwarded from the edge node can reach the host-published
+    # nginx ports on 80/443. A bridged wg0 would live only in the
+    # container's namespace and the tunneled traffic would never reach nginx.
+    network_mode: host
     cap_add:
       - NET_ADMIN
       - SYS_MODULE
-    ports:
-      - "51820:51820/udp"
     volumes:
-      - ./wireguard:/etc/wireguard/
+      # linuxserver/wireguard reads wg0.conf from /config/wg_confs (and
+      # /etc/wireguard is a symlink to it in the image).
+      - ./wireguard:/config/wg_confs
   nginx:
-    image: nginx:stable
+    image: nginx@sha256:3365b0811db5367912f2591c660ec6b4ec3795f3a9e02f675104d1bd25bbb652
     container_name: nginx
     restart: unless-stopped
     ports:
       - "80:80"
       - "443:443"
     volumes:
-      - /etc/letsencrypt:/etc/letsencrypt:ro
+      # Nginx only needs the cert/key material. Mount live/ and archive/
+      # separately instead of all of /etc/letsencrypt so the Cloudflare API
+      # token (cloudflare.ini) is not visible inside the web server container.
+      - /etc/letsencrypt/live:/etc/letsencrypt/live:ro
+      - /etc/letsencrypt/archive:/etc/letsencrypt/archive:ro
       - ./nginx/conf.d/default.conf:/etc/nginx/conf.d/default.conf:ro
       - ./nginx/templates:/etc/nginx/templates:ro
     environment:
@@ -43,7 +54,7 @@ services:
       # Preserve Nginx runtime variables such as $host during template rendering.
       NGINX_ENVSUBST_FILTER: '^(DOMAIN|HOMELAB_IP)$'
   certbot:
-    image: certbot/dns-cloudflare:latest
+    image: certbot/dns-cloudflare@sha256:bdc6f1fc86e60a534cafb5720b507b1534445662b900e8265a1fb293bd5d97fc
     container_name: certbot
     profiles:
       - manual
@@ -55,7 +66,7 @@ services:
     entrypoint:
       - certbot
   pihole:
-    image: pihole/pihole:latest
+    image: pihole/pihole@sha256:dfc42061ef48df869b8ac128ff7a5d4af021d113419ac1458995f100f870d026
     container_name: pihole
     restart: unless-stopped
     # Host networking: Pi-hole is the LAN's DNS *and DHCP* server, and DHCP
