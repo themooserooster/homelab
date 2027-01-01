@@ -4,14 +4,19 @@ set -euo pipefail
 # Back up the homelab's small-but-precious state to a separate disk:
 #   - local/.jellyfin/config   (library database, users, metadata, artwork)
 #   - local/.pihole/etc-pihole (Pi-hole database and config)
+#   - local/.radarr/config     (Radarr database and config)
+#   - local/.sonarr/config     (Sonarr database and config)
+#   - local/.seerr/config      (Seerr database and config)
+#   - local/.qbittorrent/config (qBittorrent config/resume data)
 #   - local/wireguard          (tunnel private keys)
 #   - /etc/letsencrypt         (certs + the Cloudflare API token)
 #   - local/.env               (secrets)
 #
-# Jellyfin's and Pi-hole's databases are SQLite, so both containers are
-# stopped briefly for a consistent copy and restarted afterwards — even if
-# the backup fails midway. Driven daily at 04:30 by homelab-backup.timer
-# (see install-backup-timer.sh); manual runs are fine too:
+# Jellyfin, Pi-hole, Radarr, Sonarr, Seerr, and qBittorrent keep state on disk,
+# so those containers are stopped briefly for a consistent copy and restarted
+# afterwards — even if the backup fails midway. Driven daily at 04:30 by
+# homelab-backup.timer (see install-backup-timer.sh); manual runs are fine
+# too:
 #
 #   sudo scripts/backup-homelab-state.sh
 #
@@ -66,17 +71,18 @@ log "Creating $DEST"
 mkdir "$DEST"
 echo "  Destination device: $(findmnt -no SOURCE --target "$BACKUP_DIR")"
 
-# Stop jellyfin and pihole, copy, then start them again — on every exit
-# path (failures, TERM/INT), not just success. STACK_STOPPED is set before
-# the stop attempt so a half-completed stop is still undone.
+# Stop the SQLite-backed services, copy, then start them again — on every
+# exit path (failures, TERM/INT), not just success. STACK_STOPPED is set
+# before the stop attempt so a half-completed stop is still undone.
+STOP_SERVICES=(jellyfin pihole radarr sonarr seerr qbittorrent)
 STACK_STOPPED=0
 restart_stack() {
   if [ "$STACK_STOPPED" -eq 1 ]; then
-    log "Restarting jellyfin and pihole"
+    log "Restarting ${STOP_SERVICES[*]}"
     STACK_STOPPED=0
-    if ! (cd "$LOCAL_DIR" && docker compose start jellyfin pihole); then
+    if ! (cd "$LOCAL_DIR" && docker compose start "${STOP_SERVICES[@]}"); then
       echo "ERROR: could not restart the stack — start it manually:" >&2
-      echo "         cd $LOCAL_DIR && docker compose start jellyfin pihole" >&2
+      echo "         cd $LOCAL_DIR && docker compose start ${STOP_SERVICES[*]}" >&2
       return 1
     fi
   fi
@@ -85,9 +91,9 @@ trap 'restart_stack || exit 1' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-log "Stopping jellyfin and pihole for a consistent snapshot"
+log "Stopping ${STOP_SERVICES[*]} for a consistent snapshot"
 STACK_STOPPED=1
-(cd "$LOCAL_DIR" && docker compose stop jellyfin pihole)
+(cd "$LOCAL_DIR" && docker compose stop "${STOP_SERVICES[@]}")
 
 log "Copying Jellyfin config (database, users, metadata)"
 if [ -d "$LOCAL_DIR/.jellyfin/config" ]; then
@@ -103,6 +109,34 @@ if [ -d "$LOCAL_DIR/.pihole/etc-pihole" ]; then
   cp -a "$LOCAL_DIR/.pihole/etc-pihole" "$DEST/pihole-etc-pihole"
 else
   echo "  local/.pihole/etc-pihole not found, skipping."
+fi
+
+log "Copying Radarr config (database and settings)"
+if [ -d "$LOCAL_DIR/.radarr/config" ]; then
+  cp -a "$LOCAL_DIR/.radarr/config" "$DEST/radarr-config"
+else
+  echo "  local/.radarr/config not found, skipping."
+fi
+
+log "Copying Sonarr config (database and settings)"
+if [ -d "$LOCAL_DIR/.sonarr/config" ]; then
+  cp -a "$LOCAL_DIR/.sonarr/config" "$DEST/sonarr-config"
+else
+  echo "  local/.sonarr/config not found, skipping."
+fi
+
+log "Copying Seerr config (database and settings)"
+if [ -d "$LOCAL_DIR/.seerr/config" ]; then
+  cp -a "$LOCAL_DIR/.seerr/config" "$DEST/seerr-config"
+else
+  echo "  local/.seerr/config not found, skipping."
+fi
+
+log "Copying qBittorrent config (settings and resume data)"
+if [ -d "$LOCAL_DIR/.qbittorrent/config" ]; then
+  cp -a "$LOCAL_DIR/.qbittorrent/config" "$DEST/qbittorrent-config"
+else
+  echo "  local/.qbittorrent/config not found, skipping."
 fi
 
 log "Copying Wireguard config (private keys)"
@@ -132,11 +166,15 @@ homelab state backup
 Created:   $(date -Is)
 Host:      $(hostname)
 Repo:      $LOCAL_DIR
-Services stopped during backup: jellyfin, pihole
+Services stopped during backup: jellyfin, pihole, radarr, sonarr, seerr, qbittorrent
 
 Contents -> original location:
   jellyfin-config/    $LOCAL_DIR/.jellyfin/config  (log/ and transcodes/ excluded)
   pihole-etc-pihole/  $LOCAL_DIR/.pihole/etc-pihole
+  radarr-config/      $LOCAL_DIR/.radarr/config
+  sonarr-config/      $LOCAL_DIR/.sonarr/config
+  seerr-config/       $LOCAL_DIR/.seerr/config
+  qbittorrent-config/ $LOCAL_DIR/.qbittorrent/config
   wireguard/          $LOCAL_DIR/wireguard        (private keys)
   letsencrypt/        /etc/letsencrypt            (cloudflare.ini: secret)
   env                 $ENV_FILE                   (secrets)

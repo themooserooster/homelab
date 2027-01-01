@@ -77,15 +77,22 @@ if [ ! -f "$ENV_FILE" ]; then
     echo "  A password is required (the example default is insecure)."
   done
 
+  read -rs -p "ProtonVPN WireGuard private key (blank to configure later): " PROTONVPN_WIREGUARD_PRIVATE_KEY || PROTONVPN_WIREGUARD_PRIVATE_KEY=""
+  echo
+  read -r -p "ProtonVPN server country [United States]: " PROTONVPN_SERVER_COUNTRIES || PROTONVPN_SERVER_COUNTRIES=""
+  PROTONVPN_SERVER_COUNTRIES="${PROTONVPN_SERVER_COUNTRIES:-United States}"
+
   # Values go through the environment (not awk -v) so backslashes in them
   # survive; umask keeps the file private from the moment it's created.
   ( umask 077
     DOMAIN="$DOMAIN" HOMELAB_IP="$HOMELAB_IP" TZ="$TZ" PIHOLE_PASSWORD="$PIHOLE_PASSWORD" \
     JELLYFIN_MEDIA_DIR="$JELLYFIN_MEDIA_DIR" BACKUP_DIR="$BACKUP_DIR" \
+    PROTONVPN_WIREGUARD_PRIVATE_KEY="$PROTONVPN_WIREGUARD_PRIVATE_KEY" \
+    PROTONVPN_SERVER_COUNTRIES="$PROTONVPN_SERVER_COUNTRIES" \
     awk '
-      BEGIN { split("DOMAIN HOMELAB_IP TZ PIHOLE_PASSWORD JELLYFIN_MEDIA_DIR BACKUP_DIR", keys, " ") }
+      BEGIN { split("DOMAIN HOMELAB_IP TZ PIHOLE_PASSWORD JELLYFIN_MEDIA_DIR BACKUP_DIR PROTONVPN_WIREGUARD_PRIVATE_KEY PROTONVPN_SERVER_COUNTRIES", keys, " ") }
       {
-        for (i = 1; i <= 6; i++)
+        for (i = 1; i <= 8; i++)
           if (index($0, keys[i] "=") == 1) { print keys[i] "=" ENVIRON[keys[i]]; next }
         print
       }
@@ -95,7 +102,7 @@ if [ ! -f "$ENV_FILE" ]; then
   chmod 600 "$ENV_FILE"
 
   # Fail loudly if .env.example and the prompt list ever drift apart.
-  for key in DOMAIN HOMELAB_IP TZ PIHOLE_PASSWORD JELLYFIN_MEDIA_DIR BACKUP_DIR; do
+  for key in DOMAIN HOMELAB_IP TZ PIHOLE_PASSWORD JELLYFIN_MEDIA_DIR BACKUP_DIR PROTONVPN_WIREGUARD_PRIVATE_KEY PROTONVPN_SERVER_COUNTRIES; do
     if ! grep -q "^$key=" "$ENV_FILE"; then
       echo "ERROR: $key missing from $ENV_FILE; update the prompt list in $0." >&2
       exit 1
@@ -248,7 +255,7 @@ ufw allow from "$WG_CIDR" to any port 22 proto tcp
 # HOMELAB_IP in compose.yml, so the tunnel can't reach them; only the
 # all-interfaces ports (22, 80, 443, 51820/udp) get tunnel rules.
 log "Allowing app ports from $LAN_CIDR"
-for port in 80 443 8096 8083; do
+for port in 80 443 8096 8083 5055 7878 8989 8080; do
   ufw allow from "$LAN_CIDR" to any port "$port" proto tcp
 done
 ufw allow from "$LAN_CIDR" to any port 53 proto tcp
@@ -390,11 +397,20 @@ log "Installing DOCKER-USER iptables rules for LAN/tunnel scoping"
 log "Creating host directories for bind mounts"
 # Certbot state (nginx mounts it read-only; certbot needs write access).
 mkdir -p /etc/letsencrypt /var/lib/letsencrypt /var/log/letsencrypt
-# Jellyfin media — JELLYFIN_MEDIA_DIR from local/.env (a dedicated drive or
-# NAS mount works; compose bind-mounts the music/movies/tv subdirectories).
-mkdir -p "$JELLYFIN_MEDIA_DIR/music" "$JELLYFIN_MEDIA_DIR/movies" "$JELLYFIN_MEDIA_DIR/tv"
+# Media — JELLYFIN_MEDIA_DIR from local/.env (a dedicated drive or NAS mount
+# works; compose bind-mounts music/movies/tv for Jellyfin, movies/tv for
+# Radarr/Sonarr, and a shared downloads directory for the *arr apps).
+mkdir -p "$JELLYFIN_MEDIA_DIR/music" "$JELLYFIN_MEDIA_DIR/movies" \
+  "$JELLYFIN_MEDIA_DIR/tv" "$JELLYFIN_MEDIA_DIR/downloads"
 # Let the invoking user (and containers via UID mapping) manage media.
 chown -R "$INVOKING_USER:$INVOKING_USER" "$JELLYFIN_MEDIA_DIR"
+# App config directories. Seerr's image runs as the non-root node user
+# (UID/GID 1000) and would otherwise fail to write a root-owned bind mount.
+mkdir -p "$LOCAL_DIR/.seerr/config" "$LOCAL_DIR/.radarr/config" \
+  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"
+chown -R 1000:1000 "$LOCAL_DIR/.seerr/config"
+chown -R "$INVOKING_USER:$INVOKING_USER" "$LOCAL_DIR/.radarr/config" \
+  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"
 
 # ------------------------------------------------- Cert renewal timer -----
 log "Installing cert renewal systemd units"

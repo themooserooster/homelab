@@ -31,6 +31,13 @@ services:
       # linuxserver/wireguard reads wg0.conf from /config/wg_confs (and
       # /etc/wireguard is a symlink to it in the image).
       - ./wireguard:/config/wg_confs
+    environment:
+      # Match the host user so the container doesn't chown the bind-mounted
+      # ./wireguard directory to its default abc UID/GID (911), which would
+      # make the repo dirty/unresettable for the homelab user.
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-America/Chicago}
   nginx:
     image: nginx@sha256:3365b0811db5367912f2591c660ec6b4ec3795f3a9e02f675104d1bd25bbb652
     container_name: nginx
@@ -101,7 +108,106 @@ services:
       FTLCONF_dns_hosts: |-
         ${HOMELAB_IP:?set HOMELAB_IP in local/.env} dns.${DOMAIN:?set DOMAIN in local/.env}
         ${HOMELAB_IP:?set HOMELAB_IP in local/.env} jellyfin.${DOMAIN:?set DOMAIN in local/.env}
+        ${HOMELAB_IP:?set HOMELAB_IP in local/.env} seerr.${DOMAIN:?set DOMAIN in local/.env}
+        ${HOMELAB_IP:?set HOMELAB_IP in local/.env} radarr.${DOMAIN:?set DOMAIN in local/.env}
+        ${HOMELAB_IP:?set HOMELAB_IP in local/.env} sonarr.${DOMAIN:?set DOMAIN in local/.env}
+        ${HOMELAB_IP:?set HOMELAB_IP in local/.env} qbittorrent.${DOMAIN:?set DOMAIN in local/.env}
     volumes:
       - ./.pihole/etc-pihole:/etc/pihole
-    
+  seerr:
+    image: ghcr.io/seerr-team/seerr@sha256:aadee014b40e28cf9aa4928bc9d1183a6eb08f8c44d543cddc9efdcb16549be2
+    container_name: seerr
+    restart: unless-stopped
+    # The official image expects an init process and runs as the non-root
+    # node user (UID/GID 1000), so its bind-mounted config directory must be
+    # writable by that user (provision.sh creates/chowns it).
+    init: true
+    ports:
+      - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:5055:5055"
+    volumes:
+      - ./.seerr/config:/app/config
+    environment:
+      - TZ=${TZ:-America/Chicago}
+      - LOG_LEVEL=info
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+  radarr:
+    image: lscr.io/linuxserver/radarr@sha256:19c62708aa10459ab1a71261e0b3d4827f619a08a6b0d9b10deea854b587f25a
+    container_name: radarr
+    restart: unless-stopped
+    ports:
+      - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:7878:7878"
+    volumes:
+      - ./.radarr/config:/config
+      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/movies:/movies
+      # Shared with Sonarr so both see import/download paths identically.
+      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/downloads:/downloads
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-America/Chicago}
+  sonarr:
+    image: lscr.io/linuxserver/sonarr@sha256:d6bac2bcea29983e4588289bfcea8264639a7f2fce5d2a71af2c4283c15e9293
+    container_name: sonarr
+    restart: unless-stopped
+    ports:
+      - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:8989:8989"
+    volumes:
+      - ./.sonarr/config:/config
+      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/tv:/tv
+      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/downloads:/downloads
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-America/Chicago}
+  gluetun:
+    # ProtonVPN egress for qBittorrent only. Gluetun's firewall blocks
+    # qBittorrent's traffic if the tunnel drops (kill switch).
+    image: qmcgaw/gluetun@sha256:b395fc6795b153dbbbee49e30a44b3684dc111e924d4ccdf0b48d9c42a40a3f6
+    container_name: gluetun
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    # qBittorrent shares this network namespace, so its WebUI port (8080)
+    # is published here and bound to the home node's LAN address.
+    ports:
+      - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:8080:8080"
+    environment:
+      - VPN_SERVICE_PROVIDER=protonvpn
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${PROTONVPN_WIREGUARD_PRIVATE_KEY:-}
+      - SERVER_COUNTRIES=${PROTONVPN_SERVER_COUNTRIES:-United States}
+      - TZ=${TZ:-America/Chicago}
+      # Generating a Proton WireGuard config with NAT-PMP enabled lets
+      # gluetun request a forwarded port; opt in via .env (see readme).
+      - VPN_PORT_FORWARDING=${PROTONVPN_PORT_FORWARDING:-off}
+      - VPN_PORT_FORWARDING_PROVIDER=protonvpn
+    # Give the shared namespace a friendly DNS alias so Radarr/Sonarr and
+    # nginx can reach qBittorrent as qbittorrent:8080.
+    networks:
+      default:
+        aliases:
+          - qbittorrent
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent@sha256:5f60c84225b8798b5e5d80773b5f9788858062ae925984be76718bea912f32a7
+    container_name: qbittorrent
+    restart: unless-stopped
+    # Shares gluetun's network namespace: all BitTorrent/WebUI traffic
+    # egresses through the ProtonVPN tunnel, and no ports are published here.
+    network_mode: service:gluetun
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    volumes:
+      - ./.qbittorrent/config:/config
+      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/downloads:/downloads
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-America/Chicago}
+      - WEBUI_PORT=8080
       

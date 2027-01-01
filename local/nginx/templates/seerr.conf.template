@@ -1,0 +1,36 @@
+# Seerr (media request manager for Jellyfin)
+server {
+  listen 443 ssl;
+  server_name seerr.${DOMAIN};
+
+  server_tokens off;
+
+  ssl_certificate /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
+
+  add_header Strict-Transport-Security "max-age=31536000" always;
+  add_header X-Content-Type-Options "nosniff" always;
+  add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+  add_header X-Frame-Options "SAMEORIGIN" always;
+
+  # Admin/request UI is LAN-only by default (same policy as Pi-hole). To make
+  # it reachable through the edge node, add it to the SNI allowlist in
+  # vps/nginx.conf and relax these rules.
+  allow 192.168.1.0/24;
+  allow 127.0.0.1;
+  deny all;
+
+  client_max_body_size 20M;
+
+  location / {
+    proxy_pass http://seerr:5055;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+  }
+}

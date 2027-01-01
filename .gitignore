@@ -1,5 +1,9 @@
 **/.jellyfin/
 **/.pihole/
+**/.radarr/
+**/.sonarr/
+**/.seerr/
+**/.qbittorrent/
 
 # Env files hold secrets — never commit them. Copy .env.example to .env instead.
 .env**

@@ -23,15 +23,70 @@ This homelab setup has two main parts:
 
 ## Apps
 
-All apps are reachable from the LAN on their default ports (Jellyfin is
-Docker-published and bound to `HOMELAB_IP`; Pi-hole runs host-networked —
-see "Local DNS and DHCP" below), in addition to the HTTPS reverse proxy at
-`https://<app>.$DOMAIN`:
+All apps are reachable from the LAN on their default ports (Jellyfin, Seerr,
+Radarr, Sonarr, and qBittorrent are Docker-published and bound to
+`HOMELAB_IP`; Pi-hole runs host-networked — see "Local DNS and DHCP" below),
+in addition to the HTTPS reverse proxy at `https://<app>.$DOMAIN`:
 
 * Jellyfin — `http://<HOMELAB_IP>:8096`
+* Seerr (media request manager for Jellyfin) — `http://<HOMELAB_IP>:5055`
+* Radarr (movie collection manager) — `http://<HOMELAB_IP>:7878`
+* Sonarr (TV series manager) — `http://<HOMELAB_IP>:8989`
+* qBittorrent (downloads, via ProtonVPN) — `http://<HOMELAB_IP>:8080`
 * Pi-hole (local DNS + DHCP + ad blocking) — web UI at
   `http://<HOMELAB_IP>:8083/admin`, DNS on `53/tcp+udp`, DHCP on `67/udp`
 * Immich (Someday)
+
+Seerr, Radarr, Sonarr, and qBittorrent are LAN-only at Nginx by default (the
+same policy as the Pi-hole admin UI); add them to the SNI allowlist in
+[vps/nginx.conf](vps/nginx.conf) only if you intend to expose them remotely.
+Radarr, Sonarr, and qBittorrent all mount the shared
+`${JELLYFIN_MEDIA_DIR}/downloads` directory at `/downloads` so imports use
+identical paths.
+
+### qBittorrent and ProtonVPN
+
+qBittorrent runs in the network namespace of [gluetun](https://github.com/qdm12/gluetun)'s
+`gluetun` container, which dials ProtonVPN over WireGuard and enforces a
+kill switch: if the tunnel drops, qBittorrent has no network access. Only
+qBittorrent uses this tunnel; the rest of the stack is unaffected.
+
+1. In the Proton dashboard (**Account → VPN → WireGuard configuration**),
+   generate a WireGuard config for a P2P server. Enable **NAT-PMP (Port
+   Forwarding)** if you want a forwarded torrent port. Copy the `PrivateKey`
+   value.
+2. Set it in `local/.env`:
+   ```dotenv
+   PROTONVPN_WIREGUARD_PRIVATE_KEY=<PrivateKey from Proton>
+   PROTONVPN_SERVER_COUNTRIES=United States
+   ```
+   The private key is valid for one year; re-generate/replace it from the
+   Proton dashboard before it expires. `local/.env` is gitignored and
+   included in backups.
+3. Apply the stack changes on the home node:
+   ```bash
+   cd /opt/homelab/local
+   docker compose up -d
+   ```
+   `docker compose up -d` recreates gluetun and qBittorrent after `.env`
+   changes (a re-run of `provision.sh` also creates the config directories).
+4. Verify the tunnel is up and qBittorrent is egressing through ProtonVPN:
+   ```bash
+   docker logs gluetun
+   docker exec gluetun wget -qO- https://ipinfo.io/ip
+   ```
+   The IP should match a ProtonVPN server, not your home WAN address.
+5. Open `https://qbittorrent.$DOMAIN` (or `http://<HOMELAB_IP>:8080`). The
+   first-run temporary WebUI password is printed in `docker logs qbittorrent`.
+6. In Radarr/Sonarr, add qBittorrent as a download client with host
+   `qbittorrent`, port `8080`, and the shared `/downloads` path. (The name
+   resolves to gluetun's network namespace, where qBittorrent listens.)
+
+Optional port forwarding: if the Proton WireGuard key was generated with
+NAT-PMP enabled, add `PROTONVPN_PORT_FORWARDING=on` to `local/.env` and
+recreate gluetun. The forwarded port is logged by gluetun and written to
+`/tmp/gluetun/forwarded_port` in the container; set qBittorrent's listening
+port to that value (it can change when the tunnel reconnects).
 
 ## Local DNS and DHCP (Pi-hole)
 
@@ -65,6 +120,10 @@ Compose configures local DNS records for the hosted apps:
 ```text
 dns.$DOMAIN       ->  HOMELAB_IP
 jellyfin.$DOMAIN  ->  HOMELAB_IP
+seerr.$DOMAIN     ->  HOMELAB_IP
+radarr.$DOMAIN    ->  HOMELAB_IP
+sonarr.$DOMAIN    ->  HOMELAB_IP
+qbittorrent.$DOMAIN -> HOMELAB_IP
 ```
 
 Add future app records to `FTLCONF_dns_hosts` in [local/compose.yml](local/compose.yml).
@@ -176,10 +235,12 @@ below):
   Jellyfin's published URL, and the TLS scripts all read it.
 * `HOMELAB_IP` — the home node's static IP on the LAN. Pi-hole's DNS listener
   (port 53) binds to it.
-* `JELLYFIN_MEDIA_DIR` — host directory holding Jellyfin's media. Compose
-  bind-mounts its `music/`, `movies/`, and `tv/` subdirectories into the
-  container, and provision.sh creates them if missing. Point it at a
-  dedicated drive or a NAS mount when you have one.
+* `JELLYFIN_MEDIA_DIR` — host directory holding the media library. Compose
+  bind-mounts its `music/`, `movies/`, and `tv/` subdirectories into
+  Jellyfin, `movies/` and `tv/` into Radarr and Sonarr, and the shared
+  `downloads/` directory into both *arr apps and qBittorrent; provision.sh
+  creates them if missing. Point it at a dedicated drive or a NAS mount when
+  you have one.
 * `BACKUP_DIR` — where the daily state backup lands (see "Backups").
   Should be a different physical disk than the OS drive; the backup script
   refuses to write to the OS filesystem.
@@ -188,18 +249,28 @@ below):
   `PIHOLE_DHCP_LEASETIME` — the lease range, the gateway option handed to
   clients, and the lease time in hours. Defaults suit 192.168.1.0/24 with
   the router at 192.168.1.254.
-* `TZ` — timezone for containers that honor it (Pi-hole).
+* `PROTONVPN_WIREGUARD_PRIVATE_KEY` — ProtonVPN WireGuard private key for
+  qBittorrent's gluetun tunnel (see "qBittorrent and ProtonVPN").
+* `PROTONVPN_SERVER_COUNTRIES` — ProtonVPN server country/region(s), comma
+  separated (default `United States`).
+* `PROTONVPN_PORT_FORWARDING` — optional `on` to request a NAT-PMP forwarded
+  port from ProtonVPN (requires a key generated with NAT-PMP enabled).
+* `TZ` — timezone for containers that honor it (Pi-hole, Seerr, Radarr,
+  Sonarr, qBittorrent, gluetun).
 * `PIHOLE_PASSWORD` — Pi-hole web UI password.
 
-The only other place to update is the local DNS records you add in the
+Local DNS records for the hosted apps are managed in Compose
+(`FTLCONF_dns_hosts` in [local/compose.yml](local/compose.yml)), not in the
 Pi-hole UI. TLS certs are issued via the Cloudflare API (see "TLS Cert
 Workflow" below), so no manual DNS records are needed for cert issuance —
 but public DNS records for internet-facing apps (e.g. `jellyfin.$DOMAIN`)
 do need to point at the edge VPS's public IP for access from outside the
 LAN. Leave them DNS-only (grey cloud) unless you intentionally want
 Cloudflare proxying HTTPS for you. Keep `dns.$DOMAIN` (the Pi-hole admin UI)
-out of public DNS: it is served LAN-only by the home Nginx config, which
-denies tunnel clients and accepts only the home LAN subnet.
+and the LAN-only `seerr.$DOMAIN`, `radarr.$DOMAIN`, `sonarr.$DOMAIN`, and
+`qbittorrent.$DOMAIN` out of public DNS: they are served LAN-only by the home
+Nginx config, which denies tunnel clients and accepts only the home LAN
+subnet.
 
 ## Provisioning the home node
 
@@ -228,8 +299,9 @@ your user, so it's safe even though `/opt` directories are world-readable by
 default), then:
 
 1. Installs OpenSSH Server, UFW, and unattended-upgrades, and allows SSH and
-   the app ports (67/udp, 80, 443, 53, 8083, 8096, 51820/udp) from the
-   connected LAN subnet, plus SSH, 80, 443, and 51820/udp from the Wireguard
+   the app ports (53, 67/udp, 80, 443, 5055, 7878, 8080, 8083, 8096, 8989,
+   51820/udp) from the connected LAN subnet, plus SSH, 80, 443, and 51820/udp
+   from the Wireguard
    tunnel (`10.0.0.0/24`). DHCP (`67/udp`) is allowed from anywhere —
    DHCPDISCOVER arrives from 0.0.0.0 to the broadcast address, so it cannot
    be source-scoped. It also disables systemd-resolved's stub listener
@@ -250,15 +322,17 @@ default), then:
    (certbot, Jellyfin metadata, container-to-container) stays allowed;
    only new inbound connections from beyond the LAN/tunnel are dropped.
 1. Creates the host directories the compose stack bind-mounts
-   (`/etc/letsencrypt`, `$JELLYFIN_MEDIA_DIR/{music,movies,tv}`).
+   (`/etc/letsencrypt`, `$JELLYFIN_MEDIA_DIR/{music,movies,tv,downloads}`,
+   and the Seerr/Radarr/Sonarr/qBittorrent config directories).
 1. Installs `certbot-renew.timer` (via
    [local/scripts/install-cert-renew-timer.sh](local/scripts/install-cert-renew-timer.sh)),
    which runs `local/scripts/renew-and-reload.sh` twice daily for unattended
    cert renewal, and `homelab-compose-update.timer`, which applies container
    image updates every Sunday at 04:00 local time.
-1. Installs `homelab-backup.timer`, which copies the stack's state (Jellyfin
-   config, Pi-hole data, Wireguard keys, certs, `local/.env`) to `BACKUP_DIR`
-   daily at 04:30 local time (see "Backups" below).
+1. Installs `homelab-backup.timer`, which copies the stack's state (Jellyfin,
+   Pi-hole, Radarr, Sonarr, Seerr, and qBittorrent configs, Wireguard keys,
+   certs, `local/.env`) to `BACKUP_DIR` daily at 04:30 local time (see
+   "Backups" below).
 1. Issues the initial TLS cert (see "TLS Cert Workflow" below): if
    `/etc/letsencrypt/cloudflare.ini` doesn't exist yet, it prompts for a
    Cloudflare API token (input hidden, file written root-only) and runs
@@ -294,8 +368,9 @@ The edge stack lives in [vps/compose.yml](vps/compose.yml):
   443 to `10.0.0.1:80` and `10.0.0.1:443` through the tunnel. It holds no
   certificates or secrets. HTTPS is SNI-filtered by an allowlist in
   `vps/nginx.conf` (currently `jellyfin.$DOMAIN`); other names — including
-  `dns.$DOMAIN` — are rejected at the edge. Add new internet-facing apps to
-  that map explicitly.
+  `dns.$DOMAIN` and the LAN-only `seerr.$DOMAIN`, `radarr.$DOMAIN`,
+  `sonarr.$DOMAIN`, and `qbittorrent.$DOMAIN` — are rejected at the edge.
+  Add new internet-facing apps to that map explicitly.
 
 Provision the VPS:
 
@@ -467,7 +542,8 @@ the machine boots:
   the `DOCKER-USER` rules that scope Docker-published ports to the LAN and
   Wireguard tunnel — kernel iptables rules don't survive reboots.
 * Every long-running service in [local/compose.yml](local/compose.yml)
-  (jellyfin, wireguard, nginx, pihole) uses `restart: unless-stopped`, so the
+  (jellyfin, wireguard, nginx, pihole, seerr, radarr, sonarr, gluetun,
+  qbittorrent) uses `restart: unless-stopped`, so the
   daemon restarts containers that were running before shutdown. No
   `docker compose up` is required after a reboot.
 
@@ -524,11 +600,11 @@ sudo systemctl start homelab-compose-update.service
 `homelab-backup.timer` (installed by provisioning) runs
 [local/scripts/backup-homelab-state.sh](local/scripts/backup-homelab-state.sh)
 daily at 04:30 local time (with up to a five-minute randomized delay). It
-briefly stops `jellyfin` and `pihole` — both run SQLite databases — so their
-state is copied while quiescent, then restarts them. The restart also
-happens if the backup fails midway, so a broken backup never leaves the
-stack down. Nginx and Wireguard don't need to be stopped: one is stateless
-and the other's config doesn't change at runtime.
+briefly stops `jellyfin`, `pihole`, `radarr`, `sonarr`, `seerr`, and
+`qbittorrent` so their state is copied while quiescent, then restarts them.
+The restart also happens if the backup fails midway, so a broken backup
+never leaves the stack down. Nginx, Wireguard, and gluetun don't need to be
+stopped: they are stateless/configuration-only.
 
 What lands in `BACKUP_DIR` (default `/mnt/media/homelab-backups`, which
 should be a different physical disk than the OS drive):
@@ -537,6 +613,10 @@ should be a different physical disk than the OS drive):
   watch state, metadata, and artwork (logs and transcode temporaries are
   excluded)
 * `pihole-etc-pihole/` — `local/.pihole/etc-pihole`
+* `radarr-config/` — `local/.radarr/config`
+* `sonarr-config/` — `local/.sonarr/config`
+* `seerr-config/` — `local/.seerr/config`
+* `qbittorrent-config/` — `local/.qbittorrent/config`
 * `wireguard/` — `local/wireguard` (tunnel private keys)
 * `letsencrypt/` — `/etc/letsencrypt` (certs plus the Cloudflare API token)
 * `env` — `local/.env`
@@ -564,14 +644,17 @@ backup over it (`cp -a` preserves ownership and permissions):
 
 ```bash
 cd /opt/homelab/local
-docker compose stop jellyfin pihole
+docker compose stop jellyfin pihole radarr sonarr seerr qbittorrent
 sudo rm -rf .jellyfin/config
 sudo cp -a /mnt/media/homelab-backups/backup-20261209-043000/jellyfin-config .jellyfin/config
-docker compose start jellyfin pihole
+docker compose start jellyfin pihole radarr sonarr seerr qbittorrent
 ```
 
 The same pattern applies to the other components: `pihole-etc-pihole` →
-`local/.pihole/etc-pihole`, `wireguard` → `local/wireguard`,
+`local/.pihole/etc-pihole`, `radarr-config` → `local/.radarr/config`,
+`sonarr-config` → `local/.sonarr/config`, `seerr-config` →
+`local/.seerr/config`, `qbittorrent-config` →
+`local/.qbittorrent/config`, `wireguard` → `local/wireguard`,
 `letsencrypt` → `/etc/letsencrypt`, and `env` → `local/.env`. These are
 live databases, so always stop the matching service before copying state
 back. And test a restore once — an untested backup is no backup at all.
