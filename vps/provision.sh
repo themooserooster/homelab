@@ -301,6 +301,12 @@ fi
 log "Starting the edge Compose stack"
 (cd "$VPS_DIR" && docker compose up -d)
 
+# Re-validate and reload Nginx on every run so an updated vps/nginx.conf is
+# applied after `git pull` even when the container was already running.
+log "Validating and reloading edge Nginx"
+(cd "$VPS_DIR" && docker compose exec -T nginx nginx -t)
+(cd "$VPS_DIR" && docker compose exec -T nginx nginx -s reload)
+
 log "Edge provisioning complete"
 cat <<EOF
 
@@ -320,6 +326,8 @@ Checks:
   - Tunnel handshakes: docker exec wireguard wg show
   - Home node reach:   (on the home node) ping 10.0.0.2
   - Public HTTPS:      curl -I https://jellyfin.<DOMAIN>
+                       curl -I https://seerr.<DOMAIN>
   - Make sure your cloud provider's firewall allows 22/tcp, 80/tcp,
-    443/tcp, and 51820/udp, and that *.DOMAIN points at ${EDGE_IP}.
+    443/tcp, and 51820/udp, and that jellyfin.<DOMAIN> and seerr.<DOMAIN>
+    point at ${EDGE_IP}.
 EOF

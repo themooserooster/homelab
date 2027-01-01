@@ -37,9 +37,11 @@ in addition to the HTTPS reverse proxy at `https://<app>.$DOMAIN`:
   `http://<HOMELAB_IP>:8083/admin`, DNS on `53/tcp+udp`, DHCP on `67/udp`
 * Immich (Someday)
 
-Seerr, Radarr, Sonarr, and qBittorrent are LAN-only at Nginx by default (the
-same policy as the Pi-hole admin UI); add them to the SNI allowlist in
-[vps/nginx.conf](vps/nginx.conf) only if you intend to expose them remotely.
+Seerr is internet-facing through the edge node (add a public DNS record for
+`seerr.$DOMAIN` pointing at the edge VPS). Radarr, Sonarr, and qBittorrent
+are LAN-only at Nginx (the same policy as the Pi-hole admin UI); add them to
+the SNI allowlist in [vps/nginx.conf](vps/nginx.conf) only if you intend to
+expose them remotely.
 Radarr, Sonarr, and qBittorrent all mount the shared
 `${JELLYFIN_MEDIA_DIR}/downloads` directory at `/downloads` so imports use
 identical paths.
@@ -263,13 +265,13 @@ Local DNS records for the hosted apps are managed in Compose
 (`FTLCONF_dns_hosts` in [local/compose.yml](local/compose.yml)), not in the
 Pi-hole UI. TLS certs are issued via the Cloudflare API (see "TLS Cert
 Workflow" below), so no manual DNS records are needed for cert issuance —
-but public DNS records for internet-facing apps (e.g. `jellyfin.$DOMAIN`)
-do need to point at the edge VPS's public IP for access from outside the
-LAN. Leave them DNS-only (grey cloud) unless you intentionally want
-Cloudflare proxying HTTPS for you. Keep `dns.$DOMAIN` (the Pi-hole admin UI)
-and the LAN-only `seerr.$DOMAIN`, `radarr.$DOMAIN`, `sonarr.$DOMAIN`, and
-`qbittorrent.$DOMAIN` out of public DNS: they are served LAN-only by the home
-Nginx config, which denies tunnel clients and accepts only the home LAN
+but public DNS records for internet-facing apps (`jellyfin.$DOMAIN` and
+`seerr.$DOMAIN`) do need to point at the edge VPS's public IP for access
+from outside the LAN. Leave them DNS-only (grey cloud) unless you
+intentionally want Cloudflare proxying HTTPS for you. Keep `dns.$DOMAIN`
+(the Pi-hole admin UI) and the LAN-only `radarr.$DOMAIN`, `sonarr.$DOMAIN`,
+and `qbittorrent.$DOMAIN` out of public DNS: they are served LAN-only by the
+home Nginx config, which denies tunnel clients and accepts only the home LAN
 subnet.
 
 ## Provisioning the home node
@@ -373,10 +375,12 @@ The edge stack lives in [vps/compose.yml](vps/compose.yml):
   full Nginx config. It runs a `stream` proxy and forwards raw TCP on 80 and
   443 to `10.0.0.1:80` and `10.0.0.1:443` through the tunnel. It holds no
   certificates or secrets. HTTPS is SNI-filtered by an allowlist in
-  `vps/nginx.conf` (currently `jellyfin.$DOMAIN`); other names — including
-  `dns.$DOMAIN` and the LAN-only `seerr.$DOMAIN`, `radarr.$DOMAIN`,
+  `vps/nginx.conf` (currently `jellyfin.$DOMAIN` and `seerr.$DOMAIN`);
+  other names — including `dns.$DOMAIN` and the LAN-only `radarr.$DOMAIN`,
   `sonarr.$DOMAIN`, and `qbittorrent.$DOMAIN` — are rejected at the edge.
-  Add new internet-facing apps to that map explicitly.
+  Add new internet-facing apps to that map explicitly. `vps/provision.sh`
+  validates and reloads Nginx on every run, so pulling an updated
+  `vps/nginx.conf` and re-running it applies the allowlist change.
 
 Provision the VPS:
 
@@ -434,10 +438,11 @@ Provision the VPS:
    docker compose up -d wireguard
    ```
 
-4. **DNS**: point the public app records (e.g. `jellyfin.$DOMAIN`) at the
-   edge VPS's public IP address. Do **not** publish `dns.$DOMAIN`: the
-   Pi-hole admin UI is LAN-only (the home Nginx template allows only the
-   local subnet and denies tunnel clients with 403).
+4. **DNS**: point the public app records (`jellyfin.$DOMAIN` and
+   `seerr.$DOMAIN`) at the edge VPS's public IP address. Do **not** publish
+   `dns.$DOMAIN`, `radarr.$DOMAIN`, `sonarr.$DOMAIN`, or
+   `qbittorrent.$DOMAIN`: those are LAN-only (their home Nginx templates
+   allow only the local subnet and deny tunnel clients with 403).
 
 Verify:
 
@@ -450,6 +455,7 @@ ping -c 3 10.0.0.2
 
 # From outside the LAN:
 curl -I https://jellyfin.$DOMAIN
+curl -I https://seerr.$DOMAIN
 ```
 
 Because the edge forwards TLS untouched, the home node's Nginx sees the
