@@ -679,6 +679,10 @@ fi
 log "Starting the Compose stack"
 (cd "$LOCAL_DIR" && docker compose up -d)
 
+# Wire up qBittorrent, Radarr, Sonarr, and Seerr now that the APIs are up.
+log "Configuring the *arr stack"
+"$SCRIPT_DIR/scripts/configure-arr-stack.sh"
+
 log "Provisioning complete for domain: $DOMAIN"
 echo "  - Stack: docker compose ps"
 echo "  - Renewal timer: systemctl list-timers certbot-renew.timer"

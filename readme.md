@@ -344,7 +344,13 @@ default), then:
    applies it — after all other interactive steps, since a changed address
    drops remote SSH sessions. Skipped when the interface already holds
    `HOMELAB_IP` statically.
-1. Starts the Compose stack (`docker compose up -d`).
+1. Starts the Compose stack (`docker compose up -d`) and wires up the *arr
+   stack via [local/scripts/configure-arr-stack.sh](local/scripts/configure-arr-stack.sh):
+   sets a persistent qBittorrent admin password (stored as
+   `QBITTORRENT_PASSWORD` in `local/.env`), adds the `/movies` and `/tv` root
+   folders and qBittorrent download clients to Radarr/Sonarr, connects
+   Radarr/Sonarr to Seerr, and initializes Seerr if Jellyfin is already
+   connected. It is idempotent and can be re-run manually.
 
 After provisioning, the one remaining manual step is disabling the router's
 DHCP server so Pi-hole is the LAN's only one (see "Switching the LAN to

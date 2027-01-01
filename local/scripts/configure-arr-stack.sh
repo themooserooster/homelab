@@ -1,0 +1,456 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Wire the *arr stack together after the Compose stack is up:
+#   - qBittorrent: ensure a persistent admin password exists (saved in
+#     local/.env as QBITTORRENT_PASSWORD) instead of the rotating temporary one
+#   - Radarr/Sonarr: add the /movies and /tv root folders and a qBittorrent
+#     download client pointing at the gluetun sidecar
+#   - Seerr: add Radarr and Sonarr, and finish initialization if Jellyfin is
+#     already connected (Seerr's Jellyfin sign-in itself still happens in the UI)
+#
+# Idempotent; called by provision.sh after the stack starts, and safe to run
+# manually on a running node.
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+LOCAL_DIR="$(dirname "$SCRIPT_DIR")"
+ENV_FILE="$LOCAL_DIR/.env"
+
+if [ ! -f "$ENV_FILE" ]; then
+  echo "WARNING: $ENV_FILE not found; skipping *arr stack configuration." >&2
+  exit 0
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "WARNING: python3 not found; skipping *arr stack configuration." >&2
+  exit 0
+fi
+
+HOMELAB_IP="$(grep -E '^HOMELAB_IP=' "$ENV_FILE" | tail -n1 | cut -d= -f2- || true)"
+DOMAIN="$(grep -E '^DOMAIN=' "$ENV_FILE" | tail -n1 | cut -d= -f2- || true)"
+if [ -z "$HOMELAB_IP" ] || [ -z "$DOMAIN" ]; then
+  echo "WARNING: HOMELAB_IP or DOMAIN missing from $ENV_FILE; skipping *arr stack configuration." >&2
+  exit 0
+fi
+
+python3 - "$LOCAL_DIR" "$ENV_FILE" "$HOMELAB_IP" "$DOMAIN" <<'PY'
+import http.cookiejar
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+LOCAL_DIR, ENV_FILE, HOMELAB_IP, DOMAIN = sys.argv[1:5]
+QBT_URL = f"http://{HOMELAB_IP}:8080"
+RADARR_URL = f"http://{HOMELAB_IP}:7878"
+SONARR_URL = f"http://{HOMELAB_IP}:8989"
+SEERR_URL = f"http://{HOMELAB_IP}:5055"
+WAIT_SECONDS = 120
+
+
+def log(msg):
+    print(f"  - {msg}", flush=True)
+
+
+def warn(msg):
+    print(f"  WARNING: {msg}", file=sys.stderr, flush=True)
+
+
+def request(method, url, headers=None, body=None, form=None, opener=None,
+            timeout=10):
+    headers = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers.setdefault("Content-Type", "application/json")
+    elif form is not None:
+        data = urllib.parse.urlencode(form).encode()
+        headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        open_fn = opener.open if opener else urllib.request.urlopen
+        with open_fn(req, timeout=timeout) as resp:
+            raw = resp.read()
+            try:
+                parsed = json.loads(raw) if raw else None
+            except Exception:
+                parsed = raw.decode(errors="replace")
+            return resp.status, parsed
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            parsed = json.loads(raw) if raw else None
+        except Exception:
+            parsed = raw.decode(errors="replace")
+        return e.code, parsed
+
+
+def url_up(url):
+    try:
+        urllib.request.urlopen(url, timeout=3)
+        return True
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+
+
+def wait_up(url, timeout=WAIT_SECONDS):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if url_up(url):
+            return True
+        time.sleep(2)
+    return False
+
+
+def read_env_value(key):
+    with open(ENV_FILE) as f:
+        for line in f:
+            if line.startswith(key + "="):
+                return line.rstrip("\n").split("=", 1)[1]
+    return ""
+
+
+def set_env_value(key, value, comment=None):
+    with open(ENV_FILE) as f:
+        lines = f.readlines()
+    found = False
+    for i, line in enumerate(lines):
+        if line.startswith(key + "="):
+            lines[i] = f"{key}={value}\n"
+            found = True
+    if not found:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        if comment:
+            lines.append(f"\n{comment}\n")
+        lines.append(f"{key}={value}\n")
+    st = os.stat(ENV_FILE)
+    tmp = ENV_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.writelines(lines)
+    os.chmod(tmp, 0o600)
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except PermissionError:
+        pass
+    os.replace(tmp, ENV_FILE)
+
+
+# ------------------------------------------------------------ qBittorrent --
+def qbit_login(password):
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar))
+    status, _ = request("POST", f"{QBT_URL}/api/v2/auth/login", opener=opener,
+                        form={"username": "admin", "password": password})
+    return opener, jar, status
+
+
+def qbit_temp_password():
+    try:
+        logs = subprocess.check_output(
+            ["docker", "logs", "qbittorrent"],
+            stderr=subprocess.STDOUT, text=True,
+        )
+    except Exception:
+        return None
+    m = re.search(r"temporary password is provided for this session: (\S+)", logs)
+    return m.group(1) if m else None
+
+
+qbit_password = None
+if wait_up(f"{QBT_URL}/api/v2/app/version"):
+    existing = read_env_value("QBITTORRENT_PASSWORD")
+    opener = None
+    if existing:
+        opener, jar, status = qbit_login(existing)
+        if status in (200, 204) and len(jar) > 0:
+            qbit_password = existing
+            log("qBittorrent password already configured")
+    if not qbit_password:
+        temp = qbit_temp_password()
+        if temp:
+            opener, jar, status = qbit_login(temp)
+            if status in (200, 204) and len(jar) > 0:
+                new_password = secrets.token_urlsafe(24)
+                status, _ = request(
+                    "POST", f"{QBT_URL}/api/v2/app/setPreferences",
+                    opener=opener,
+                    form={"json": json.dumps({"web_ui_password": new_password})},
+                )
+                verify_opener, verify_jar, verify_status = qbit_login(new_password)
+                if status == 200 and verify_status in (200, 204) and len(verify_jar) > 0:
+                    set_env_value(
+                        "QBITTORRENT_PASSWORD", new_password,
+                        "# qBittorrent WebUI admin password (configured for the *arr stack)",
+                    )
+                    qbit_password = new_password
+                    log("qBittorrent admin password set and saved to local/.env")
+                else:
+                    warn("could not persist the qBittorrent admin password")
+    if not qbit_password:
+        warn("qBittorrent login failed; skipping download-client setup")
+else:
+    warn("qBittorrent API did not come up; skipping download-client setup")
+
+
+# ------------------------------------------------------------ Radarr/Sonarr --
+def read_api_key(config_path):
+    deadline = time.time() + WAIT_SECONDS
+    while time.time() < deadline:
+        try:
+            with open(config_path) as f:
+                text = f.read()
+            m = re.search(r"<ApiKey>([^<]+)</ApiKey>", text)
+            if m:
+                return m.group(1)
+        except OSError:
+            pass
+        time.sleep(2)
+    return None
+
+
+def wait_app(url, headers):
+    deadline = time.time() + WAIT_SECONDS
+    while time.time() < deadline:
+        try:
+            status, _ = request("GET", f"{url}/api/v3/system/status",
+                                headers=headers)
+            if status == 200:
+                return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+
+def ensure_root_folder(url, headers, path):
+    status, folders = request("GET", f"{url}/api/v3/rootfolder", headers=headers)
+    if status == 200 and any(
+            os.path.normpath(f.get("path", "")) == path for f in folders or []):
+        log(f"{path} root folder already exists")
+        return
+    status, resp = request("POST", f"{url}/api/v3/rootfolder", headers=headers,
+                           body={"path": path})
+    if status in (200, 201):
+        log(f"added root folder {path}")
+    else:
+        warn(f"could not add root folder {path} (HTTP {status}: {resp})")
+
+
+def ensure_qbit_download_client(url, headers, app, category, share):
+    status, clients = request("GET", f"{url}/api/v3/downloadclient",
+                              headers=headers)
+    if status == 200 and any(
+            c.get("implementation", "").lower() == "qbittorrent"
+            for c in clients or []):
+        log(f"{app} qBittorrent download client already exists")
+        return
+    if not qbit_password:
+        warn(f"skipping {app} qBittorrent download client (no qBittorrent password)")
+        return
+    status, schema = request("GET", f"{url}/api/v3/downloadclient/schema",
+                             headers=headers)
+    template = None
+    if status == 200:
+        template = next(
+            (s for s in schema or []
+             if s.get("implementation") == "QBittorrent"), None)
+    if not template:
+        warn(f"could not read {app} qBittorrent client schema")
+        return
+    payload = dict(template)
+    payload.pop("id", None)
+    payload.update({
+        "enable": True,
+        "protocol": "torrent",
+        "priority": 1,
+        "removeCompletedDownloads": True,
+        "removeFailedDownloads": True,
+        "name": "qBittorrent",
+        "implementation": "QBittorrent",
+        "configContract": "QBittorrentSettings",
+        "tags": [],
+    })
+    category_field = "movieCategory" if app == "radarr" else "tvCategory"
+    category_import_field = ("movieImportedCategory" if app == "radarr"
+                             else "tvImportedCategory")
+    field_values = {
+        "host": "qbittorrent",
+        "port": 8080,
+        "useSsl": False,
+        "urlBase": "",
+        "apiKey": "",
+        "username": "admin",
+        "password": qbit_password,
+        category_field: category,
+        category_import_field: "",
+    }
+    fields = []
+    for field in payload.get("fields", []):
+        field = dict(field)
+        if field.get("name") in field_values:
+            field["value"] = field_values[field["name"]]
+        fields.append(field)
+    payload["fields"] = fields
+    status, _ = request("POST", f"{url}/api/v3/downloadclient/test",
+                        headers=headers, body=payload)
+    if status not in (200, 201, 204):
+        warn(f"{app} qBittorrent connection test failed (HTTP {status}); skipping client")
+        return
+    status, resp = request("POST", f"{url}/api/v3/downloadclient",
+                           headers=headers, body=payload)
+    if status in (200, 201):
+        log(f"added qBittorrent download client to {app}")
+    else:
+        warn(f"could not add qBittorrent to {app} (HTTP {status}: {resp})")
+
+
+def pick_profile(url, headers):
+    status, profiles = request("GET", f"{url}/api/v3/qualityprofile",
+                               headers=headers)
+    if status == 200 and profiles:
+        for profile in profiles:
+            if profile.get("name") == "HD-1080p":
+                return profile["id"], profile["name"]
+        return profiles[0]["id"], profiles[0]["name"]
+    return 1, "Any"
+
+
+radarr_key = read_api_key(os.path.join(LOCAL_DIR, ".radarr", "config", "config.xml"))
+sonarr_key = read_api_key(os.path.join(LOCAL_DIR, ".sonarr", "config", "config.xml"))
+radarr_headers = {"X-Api-Key": radarr_key} if radarr_key else {}
+sonarr_headers = {"X-Api-Key": sonarr_key} if sonarr_key else {}
+
+radarr_profile = (1, "Any")
+sonarr_profile = (1, "Any")
+
+if radarr_key and wait_app(RADARR_URL, radarr_headers):
+    ensure_root_folder(RADARR_URL, radarr_headers, "/movies")
+    ensure_qbit_download_client(RADARR_URL, radarr_headers, "radarr", "radarr", None)
+    radarr_profile = pick_profile(RADARR_URL, radarr_headers)
+else:
+    warn("Radarr API did not come up; skipping Radarr setup")
+
+if sonarr_key and wait_app(SONARR_URL, sonarr_headers):
+    ensure_root_folder(SONARR_URL, sonarr_headers, "/tv")
+    ensure_qbit_download_client(SONARR_URL, sonarr_headers, "sonarr", "tv-sonarr", None)
+    sonarr_profile = pick_profile(SONARR_URL, sonarr_headers)
+else:
+    warn("Sonarr API did not come up; skipping Sonarr setup")
+
+
+# ------------------------------------------------------------------ Seerr --
+seerr_settings_path = os.path.join(LOCAL_DIR, ".seerr", "config", "settings.json")
+seerr_api_key = None
+deadline = time.time() + WAIT_SECONDS
+while time.time() < deadline:
+    try:
+        with open(seerr_settings_path) as f:
+            seerr_settings = json.load(f)
+        seerr_api_key = (seerr_settings.get("main") or {}).get("apiKey")
+        if seerr_api_key:
+            break
+    except Exception:
+        pass
+    time.sleep(2)
+
+if not seerr_api_key:
+    warn("Seerr settings not ready; skipping Seerr setup")
+elif not wait_up(f"{SEERR_URL}/api/v1/status"):
+    warn("Seerr API did not come up; skipping Seerr setup")
+else:
+    seerr_headers = {"X-Api-Key": seerr_api_key}
+    if radarr_key:
+        status, arrs = request("GET", f"{SEERR_URL}/api/v1/settings/radarr",
+                               headers=seerr_headers)
+        if status == 200 and any(
+                a.get("hostname") == "radarr" for a in arrs or []):
+            log("Seerr already has Radarr configured")
+        else:
+            body = {
+                "name": "Radarr",
+                "hostname": "radarr",
+                "port": 7878,
+                "apiKey": radarr_key,
+                "useSsl": False,
+                "baseUrl": "",
+                "activeProfileId": radarr_profile[0],
+                "activeProfileName": radarr_profile[1],
+                "activeDirectory": "/movies",
+                "is4k": False,
+                "minimumAvailability": "Released",
+                "isDefault": True,
+                "externalUrl": f"https://radarr.{DOMAIN}",
+                "syncEnabled": True,
+                "preventSearch": False,
+            }
+            status, resp = request("POST", f"{SEERR_URL}/api/v1/settings/radarr",
+                                   headers=seerr_headers, body=body)
+            if status in (200, 201):
+                log("connected Radarr to Seerr")
+            else:
+                warn(f"could not connect Radarr to Seerr (HTTP {status}: {resp})")
+    if sonarr_key:
+        status, arrs = request("GET", f"{SEERR_URL}/api/v1/settings/sonarr",
+                               headers=seerr_headers)
+        if status == 200 and any(
+                a.get("hostname") == "sonarr" for a in arrs or []):
+            log("Seerr already has Sonarr configured")
+        else:
+            body = {
+                "name": "Sonarr",
+                "hostname": "sonarr",
+                "port": 8989,
+                "apiKey": sonarr_key,
+                "useSsl": False,
+                "baseUrl": "",
+                "activeProfileId": sonarr_profile[0],
+                "activeProfileName": sonarr_profile[1],
+                "activeDirectory": "/tv",
+                "activeLanguageProfileId": 1,
+                "is4k": False,
+                "enableSeasonFolders": True,
+                "isDefault": True,
+                "externalUrl": f"https://sonarr.{DOMAIN}",
+                "syncEnabled": True,
+                "preventSearch": False,
+            }
+            status, resp = request("POST", f"{SEERR_URL}/api/v1/settings/sonarr",
+                                   headers=seerr_headers, body=body)
+            if status in (200, 201):
+                log("connected Sonarr to Seerr")
+            else:
+                warn(f"could not connect Sonarr to Seerr (HTTP {status}: {resp})")
+    # Seerr only becomes fully usable once Jellyfin has been connected.
+    status, public = request("GET", f"{SEERR_URL}/api/v1/settings/public",
+                             headers=seerr_headers)
+    initialized = None
+    if status == 200 and isinstance(public, dict):
+        initialized = public.get("initialized")
+    try:
+        with open(seerr_settings_path) as f:
+            fresh_settings = json.load(f)
+        jf = fresh_settings.get("jellyfin") or {}
+        jellyfin_connected = bool(jf.get("ip") and jf.get("apiKey"))
+    except Exception:
+        jellyfin_connected = False
+    if jellyfin_connected and not initialized:
+        status, resp = request("POST", f"{SEERR_URL}/api/v1/settings/initialize",
+                               headers=seerr_headers, body={})
+        if status in (200, 201, 204):
+            log("initialized Seerr (Jellyfin already connected)")
+        else:
+            warn(f"could not initialize Seerr (HTTP {status}: {resp})")
+    elif jellyfin_connected:
+        log("Seerr already initialized with Jellyfin")
+    else:
+        log("Seerr still needs Jellyfin onboarding in the browser, then re-run this script")
+PY

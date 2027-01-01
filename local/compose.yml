@@ -199,9 +199,12 @@ services:
     # Shares gluetun's network namespace: all BitTorrent/WebUI traffic
     # egresses through the ProtonVPN tunnel, and no ports are published here.
     network_mode: service:gluetun
+    # Only start ordering, not service_healthy: gluetun's first startup
+    # healthcheck can take ~30s and transiently report unhealthy while the
+    # tunnel comes up; gluetun's firewall still blocks qBittorrent traffic
+    # until the VPN is actually connected.
     depends_on:
-      gluetun:
-        condition: service_healthy
+      - gluetun
     volumes:
       - ./.qbittorrent/config:/config
       - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/downloads:/downloads
