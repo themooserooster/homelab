@@ -241,14 +241,18 @@ else:
     whitelist = [x.strip() for x in
                  (get_ini_misc_value(sab_ini, "host_whitelist") or "").split(",")
                  if x.strip()]
+    new_whitelist = list(whitelist)
     for needed in ("sabnzbd", "sabnzbd:8080", f"sabnzbd.{DOMAIN}",
                    HOMELAB_IP, f"{HOMELAB_IP}:8081", "localhost", "127.0.0.1"):
-        if needed not in whitelist:
-            whitelist.append(needed)
-    sab_ini = set_ini_misc_value(
-        sab_ini, "host_whitelist", ",".join(whitelist) + ",")
-    sab_ini = set_ini_misc_value(sab_ini, "download_dir", "/downloads/incomplete")
-    sab_ini = set_ini_misc_value(sab_ini, "complete_dir", "/downloads/complete")
+        if needed not in new_whitelist:
+            new_whitelist.append(needed)
+    if new_whitelist != whitelist:
+        sab_ini = set_ini_misc_value(
+            sab_ini, "host_whitelist", ",".join(new_whitelist) + ",")
+    if get_ini_misc_value(sab_ini, "download_dir") != "/downloads/incomplete":
+        sab_ini = set_ini_misc_value(sab_ini, "download_dir", "/downloads/incomplete")
+    if get_ini_misc_value(sab_ini, "complete_dir") != "/downloads/complete":
+        sab_ini = set_ini_misc_value(sab_ini, "complete_dir", "/downloads/complete")
     if sab_ini != original_ini:
         st = os.stat(sab_ini_path)
         tmp = sab_ini_path + ".tmp"
