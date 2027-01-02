@@ -47,6 +47,7 @@ import urllib.request
 
 LOCAL_DIR, ENV_FILE, HOMELAB_IP, DOMAIN = sys.argv[1:5]
 QBT_URL = f"http://{HOMELAB_IP}:8080"
+SAB_URL = f"http://{HOMELAB_IP}:8081"
 RADARR_URL = f"http://{HOMELAB_IP}:7878"
 SONARR_URL = f"http://{HOMELAB_IP}:8989"
 SEERR_URL = f"http://{HOMELAB_IP}:5055"
@@ -201,6 +202,127 @@ else:
     warn("qBittorrent API did not come up; skipping download-client setup")
 
 
+# ---------------------------------------------------------------- SABnzbd ---
+sab_key = None
+sab_ini_path = os.path.join(LOCAL_DIR, ".sabnzbd", "config", "sabnzbd.ini")
+sab_ini = None
+deadline = time.time() + WAIT_SECONDS
+while time.time() < deadline:
+    try:
+        with open(sab_ini_path) as f:
+            sab_ini = f.read()
+        m = re.search(r"^api_key = (\S+)", sab_ini, re.M)
+        if m:
+            sab_key = m.group(1)
+            break
+    except OSError:
+        pass
+    time.sleep(2)
+
+if not sab_key:
+    warn("SABnzbd config not ready; skipping Usenet client setup")
+else:
+    def get_ini_misc_value(text, key):
+        m = re.search(r"^" + re.escape(key) + r" = ?(.*)$", text, re.M)
+        return m.group(1).strip() if m else None
+
+    def set_ini_misc_value(text, key, value):
+        head, sep, tail = text.partition("\n[logging]")
+        if re.search(r"^" + re.escape(key) + r" = ?.*$", head, re.M):
+            head = re.sub(
+                r"^" + re.escape(key) + r" = ?.*$",
+                f"{key} = {value}", head, count=1, flags=re.M,
+            )
+        else:
+            head = head.rstrip("\n") + f"\n{key} = {value}\n"
+        return head + sep + tail
+
+    original_ini = sab_ini
+    whitelist = [x.strip() for x in
+                 (get_ini_misc_value(sab_ini, "host_whitelist") or "").split(",")
+                 if x.strip()]
+    for needed in ("sabnzbd", "sabnzbd:8080", f"sabnzbd.{DOMAIN}",
+                   HOMELAB_IP, f"{HOMELAB_IP}:8081", "localhost", "127.0.0.1"):
+        if needed not in whitelist:
+            whitelist.append(needed)
+    sab_ini = set_ini_misc_value(
+        sab_ini, "host_whitelist", ",".join(whitelist) + ",")
+    sab_ini = set_ini_misc_value(sab_ini, "download_dir", "/downloads/incomplete")
+    sab_ini = set_ini_misc_value(sab_ini, "complete_dir", "/downloads/complete")
+    if sab_ini != original_ini:
+        st = os.stat(sab_ini_path)
+        tmp = sab_ini_path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(sab_ini)
+        os.chmod(tmp, 0o600)
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except PermissionError:
+            pass
+        os.replace(tmp, sab_ini_path)
+        log("updated SABnzbd host whitelist/download paths; restarting SABnzbd")
+        subprocess.run(["docker", "compose", "restart", "sabnzbd"],
+                       cwd=LOCAL_DIR, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False)
+
+    def sab_api(mode, extra=None):
+        params = {"mode": mode, "output": "json", "apikey": sab_key}
+        if extra:
+            params.update(extra)
+        return request("GET", f"{SAB_URL}/api?{urllib.parse.urlencode(params)}")
+
+    deadline = time.time() + WAIT_SECONDS
+    sab_ready = False
+    while time.time() < deadline:
+        try:
+            status, version = sab_api("version")
+            if status == 200 and isinstance(version, dict) and version.get("version"):
+                sab_ready = True
+                break
+        except Exception:
+            pass
+        time.sleep(2)
+
+    if not sab_ready:
+        warn("SABnzbd API did not come up; skipping Usenet client setup")
+    else:
+        log("SABnzbd API ready")
+        if not read_env_value("SABNZBD_PASSWORD"):
+            sab_password = secrets.token_urlsafe(24)
+            st1, _ = sab_api("set_config", {
+                "section": "misc", "keyword": "username", "value": "admin"})
+            st2, _ = sab_api("set_config", {
+                "section": "misc", "keyword": "password", "value": sab_password})
+            if st1 == 200 and st2 == 200:
+                set_env_value(
+                    "SABNZBD_PASSWORD", sab_password,
+                    "# SABnzbd WebUI admin password (configured for the *arr stack)",
+                )
+                log("SABnzbd WebUI admin password set and saved to local/.env")
+            else:
+                warn("could not set SABnzbd WebUI credentials")
+        else:
+            log("SABnzbd WebUI password already configured")
+
+        status, cat_cfg = sab_api("get_config", {"section": "categories"})
+        existing_cats = set()
+        if status == 200 and isinstance(cat_cfg, dict):
+            existing_cats = {
+                c.get("name") for c in
+                (cat_cfg.get("config", {}).get("categories") or [])}
+        for order, cat_name in enumerate(("radarr", "tv-sonarr"), start=20):
+            if cat_name not in existing_cats:
+                status, _ = sab_api("set_config", {
+                    "section": "categories", "keyword": cat_name,
+                    "name": cat_name, "order": str(order), "dir": "",
+                    "newzbin": cat_name,
+                })
+                if status == 200:
+                    log(f"added SABnzbd category {cat_name}")
+                else:
+                    warn(f"could not add SABnzbd category {cat_name}")
+
+
 # ------------------------------------------------------------ Radarr/Sonarr --
 def read_api_key(config_path):
     deadline = time.time() + WAIT_SECONDS
@@ -313,6 +435,71 @@ def ensure_qbit_download_client(url, headers, app, category, share):
         warn(f"could not add qBittorrent to {app} (HTTP {status}: {resp})")
 
 
+def ensure_sabnzbd_download_client(url, headers, app, category, api_key):
+    status, clients = request("GET", f"{url}/api/v3/downloadclient",
+                              headers=headers)
+    if status == 200 and any(
+            c.get("implementation", "").lower() == "sabnzbd"
+            for c in clients or []):
+        log(f"{app} SABnzbd download client already exists")
+        return
+    if not api_key:
+        warn(f"skipping {app} SABnzbd download client (SABnzbd not ready)")
+        return
+    status, schema = request("GET", f"{url}/api/v3/downloadclient/schema",
+                             headers=headers)
+    template = None
+    if status == 200:
+        template = next(
+            (s for s in schema or []
+             if s.get("implementation") == "Sabnzbd"), None)
+    if not template:
+        warn(f"could not read {app} SABnzbd client schema")
+        return
+    payload = dict(template)
+    payload.pop("id", None)
+    payload.update({
+        "enable": True,
+        "protocol": "usenet",
+        "priority": 1,
+        "removeCompletedDownloads": True,
+        "removeFailedDownloads": True,
+        "name": "SABnzbd",
+        "implementation": "Sabnzbd",
+        "configContract": "SabnzbdSettings",
+        "tags": [],
+    })
+    category_field = "movieCategory" if app == "radarr" else "tvCategory"
+    field_values = {
+        "host": "sabnzbd",
+        "port": 8080,
+        "useSsl": False,
+        "urlBase": "",
+        "apiKey": api_key,
+        "username": "",
+        "password": "",
+        category_field: category,
+    }
+    fields = []
+    for field in payload.get("fields", []):
+        field = dict(field)
+        if field.get("name") in field_values:
+            field["value"] = field_values[field["name"]]
+        fields.append(field)
+    payload["fields"] = fields
+    status, _ = request("POST", f"{url}/api/v3/downloadclient/test",
+                        headers=headers, body=payload)
+    if status not in (200, 201, 204):
+        warn(f"{app} SABnzbd connection test failed (HTTP {status}); skipping client")
+        return
+    status, resp = request("POST", f"{url}/api/v3/downloadclient",
+                           headers=headers, body=payload)
+    if status in (200, 201):
+        log(f"added SABnzbd download client to {app}")
+    else:
+        warn(f"could not add SABnzbd to {app} (HTTP {status}: {resp})")
+
+
 def pick_profile(url, headers):
     status, profiles = request("GET", f"{url}/api/v3/qualityprofile",
                                headers=headers)
@@ -385,6 +572,7 @@ if radarr_key and wait_app(RADARR_URL, radarr_headers):
     ensure_arr_auth(RADARR_URL, radarr_headers, "radarr", "RADARR_PASSWORD")
     ensure_root_folder(RADARR_URL, radarr_headers, "/movies")
     ensure_qbit_download_client(RADARR_URL, radarr_headers, "radarr", "radarr", None)
+    ensure_sabnzbd_download_client(RADARR_URL, radarr_headers, "radarr", "radarr", sab_key)
     radarr_profile = pick_profile(RADARR_URL, radarr_headers)
 else:
     warn("Radarr API did not come up; skipping Radarr setup")
@@ -393,6 +581,7 @@ if sonarr_key and wait_app(SONARR_URL, sonarr_headers):
     ensure_arr_auth(SONARR_URL, sonarr_headers, "sonarr", "SONARR_PASSWORD")
     ensure_root_folder(SONARR_URL, sonarr_headers, "/tv")
     ensure_qbit_download_client(SONARR_URL, sonarr_headers, "sonarr", "tv-sonarr", None)
+    ensure_sabnzbd_download_client(SONARR_URL, sonarr_headers, "sonarr", "tv-sonarr", sab_key)
     sonarr_profile = pick_profile(SONARR_URL, sonarr_headers)
 else:
     warn("Sonarr API did not come up; skipping Sonarr setup")
@@ -525,6 +714,7 @@ PY
 # Apps rewrite their config files with the process umask; re-assert private
 # permissions after configuration so secrets stay owner-only.
 for dir in "$LOCAL_DIR/.seerr/config" "$LOCAL_DIR/.radarr/config" \
-  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"; do
+  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config" \
+  "$LOCAL_DIR/.sabnzbd/config"; do
   [ -d "$dir" ] && chmod -R u+rwX,go-rwx "$dir"
 done
