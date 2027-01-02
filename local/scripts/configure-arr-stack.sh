@@ -505,7 +505,7 @@ def ensure_sabnzbd_download_client(url, headers, app, category, api_key):
 
 
 def enforce_1080p_limits(url, headers, app):
-    # Cap 1080p releases at 25 MB/min = ~1.5 GB/hour.
+    # Cap 1080p releases at 35 MB/min = ~2.1 GB/hour.
     status, definitions = request("GET", f"{url}/api/v3/qualitydefinition",
                                   headers=headers)
     if status == 200 and isinstance(definitions, list):
@@ -515,11 +515,11 @@ def enforce_1080p_limits(url, headers, app):
             if "1080p" not in qname:
                 continue
             if (definition.get("minSize") != 0
-                    or definition.get("preferredSize") != 20
-                    or definition.get("maxSize") != 25):
+                    or definition.get("preferredSize") != 30
+                    or definition.get("maxSize") != 35):
                 definition["minSize"] = 0
-                definition["preferredSize"] = 20
-                definition["maxSize"] = 25
+                definition["preferredSize"] = 30
+                definition["maxSize"] = 35
                 did = definition.get("id")
                 st, resp = request(
                     "PUT", f"{url}/api/v3/qualitydefinition/{did}",
@@ -528,7 +528,7 @@ def enforce_1080p_limits(url, headers, app):
                     changed_count += 1
                 else:
                     warn(f"could not update {app} quality definition {qname} (HTTP {st}: {resp})")
-        log(f"{app} 1080p size cap set to 25 MB/min (~1.5 GB/hour)")
+        log(f"{app} 1080p size cap set to 35 MB/min (~2.1 GB/hour)")
 
     def allowed_name(name):
         return "1080p" in name and "remux" not in name.lower()
