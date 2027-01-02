@@ -204,6 +204,18 @@ services:
       - PUID=1000
       - PGID=1000
       - TZ=${TZ:-America/Chicago}
+  flaresolverr:
+    # Internal helper for Prowlarr to solve Cloudflare challenges on
+    # protected indexers. Not published on the host.
+    image: ghcr.io/flaresolverr/flaresolverr@sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767
+    container_name: flaresolverr
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    shm_size: "512mb"
+    environment:
+      - LOG_LEVEL=info
+      - TZ=${TZ:-America/Chicago}
   gluetun:
     # ProtonVPN egress for qBittorrent only. Gluetun's firewall blocks
     # qBittorrent's traffic if the tunnel drops (kill switch).

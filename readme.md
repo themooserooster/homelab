@@ -35,6 +35,7 @@ in addition to the HTTPS reverse proxy at `https://<app>.$DOMAIN`:
 * qBittorrent (torrent downloads, via ProtonVPN) — `http://<HOMELAB_IP>:8080`
 * SABnzbd (Usenet downloads) — `http://<HOMELAB_IP>:8081`
 * Prowlarr (indexer manager for Radarr/Sonarr) — `http://<HOMELAB_IP>:9696`
+* FlareSolverr (internal Cloudflare-challenge helper for Prowlarr, not published)
 * Pi-hole (local DNS + DHCP + ad blocking) — web UI at
   `http://<HOMELAB_IP>:8083/admin`, DNS on `53/tcp+udp`, DHCP on `67/udp`
 * Immich (Someday)
@@ -372,7 +373,8 @@ default), then:
    the `/movies` and `/tv` root folders and both qBittorrent (torrent) and
    SABnzbd (Usenet) download clients to Radarr/Sonarr, sets SABnzbd WebUI
    credentials/download paths/categories, connects Radarr/Sonarr to
-   Prowlarr, enables Prowlarr auth if needed, enables Seerr `trustProxy`/CSRF
+   Prowlarr, enables Prowlarr auth if needed, adds FlareSolverr as Prowlarr's
+   indexer proxy, enables Seerr `trustProxy`/CSRF
    protection, connects Radarr/Sonarr to Seerr, and initializes Seerr if
    Jellyfin is already connected. It is idempotent and can be re-run manually. Daily unattended
    upgrades cover security and `-updates` packages; Samba (if installed) is
@@ -585,7 +587,7 @@ the machine boots:
   Wireguard tunnel — kernel iptables rules don't survive reboots.
 * Every long-running service in [local/compose.yml](local/compose.yml)
   (jellyfin, wireguard, nginx, pihole, seerr, radarr, sonarr, gluetun,
-  qbittorrent, sabnzbd, prowlarr) uses `restart: unless-stopped`, so the
+  qbittorrent, sabnzbd, prowlarr, flaresolverr) uses `restart: unless-stopped`, so the
   daemon restarts containers that were running before shutdown. No
   `docker compose up` is required after a reboot.
 

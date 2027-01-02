@@ -660,9 +660,68 @@ def ensure_prowlarr_application(url, headers, app, base_url, api_key):
         warn(f"could not connect {app} to Prowlarr (HTTP {status}: {resp})")
 
 
+def ensure_flaresolverr_proxy(url, headers):
+    status, proxies = request("GET", f"{url}/api/v1/indexerproxy",
+                              headers=headers)
+    if status == 200 and any(
+            p.get("implementation") == "FlareSolverr"
+            for p in proxies or []):
+        log("Prowlarr already has FlareSolverr configured")
+        return
+    status, schema = request("GET", f"{url}/api/v1/indexerproxy/schema",
+                             headers=headers)
+    template = None
+    if status == 200:
+        template = next(
+            (s for s in schema or []
+             if s.get("implementation") == "FlareSolverr"), None)
+    if not template:
+        warn("could not read Prowlarr FlareSolverr schema")
+        return
+    payload = dict(template)
+    payload.pop("id", None)
+    payload.pop("presets", None)
+    payload.update({
+        "name": "FlareSolverr",
+        "implementation": "FlareSolverr",
+        "implementationName": "FlareSolverr",
+        "configContract": "FlareSolverrSettings",
+        "tags": [],
+    })
+    fields = []
+    for field in payload.get("fields", []):
+        field = dict(field)
+        if field.get("name") == "host":
+            field["value"] = "http://flaresolverr:8191/"
+        elif field.get("name") == "requestTimeout":
+            field["value"] = 60
+        fields.append(field)
+    payload["fields"] = fields
+    # FlareSolverr may still be starting Chromium; retry the connection test.
+    deadline = time.time() + WAIT_SECONDS
+    test_ok = False
+    while time.time() < deadline:
+        status, _ = request("POST", f"{url}/api/v1/indexerproxy/test",
+                            headers=headers, body=payload)
+        if status in (200, 201, 204):
+            test_ok = True
+            break
+        time.sleep(3)
+    if not test_ok:
+        warn("Prowlarr FlareSolverr connection test failed; skipping proxy")
+        return
+    status, resp = request("POST", f"{url}/api/v1/indexerproxy",
+                           headers=headers, body=payload)
+    if status in (200, 201):
+        log("connected FlareSolverr to Prowlarr")
+    else:
+        warn(f"could not add FlareSolverr to Prowlarr (HTTP {status}: {resp})")
+
+
 if prowlarr_key and wait_app(PROWLARR_URL, prowlarr_headers, "v1"):
     ensure_arr_auth(PROWLARR_URL, prowlarr_headers, "prowlarr",
                     "PROWLARR_PASSWORD", "v1")
+    ensure_flaresolverr_proxy(PROWLARR_URL, prowlarr_headers)
     ensure_prowlarr_application(
         PROWLARR_URL, prowlarr_headers, "Radarr", "http://radarr:7878",
         radarr_key)
