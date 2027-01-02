@@ -4,8 +4,9 @@ set -euo pipefail
 # Wire the *arr stack together after the Compose stack is up:
 #   - qBittorrent: ensure a persistent admin password exists (saved in
 #     local/.env as QBITTORRENT_PASSWORD) instead of the rotating temporary one
-#   - Radarr/Sonarr: add the /movies and /tv root folders and a qBittorrent
-#     download client pointing at the gluetun sidecar
+#   - Radarr/Sonarr: add the /data/movies and /data/tv root folders,
+#     qBittorrent/SABnzbd download clients, and /downloads -> /data/downloads
+#     remote path mappings so imports hardlink instead of copying
 #   - Seerr: add Radarr and Sonarr, and finish initialization if Jellyfin is
 #     already connected (Seerr's Jellyfin sign-in itself still happens in the UI)
 #
@@ -371,6 +372,73 @@ def ensure_root_folder(url, headers, path):
         warn(f"could not add root folder {path} (HTTP {status}: {resp})")
 
 
+def ensure_remote_path_mapping(url, headers, host, remote_path, local_path):
+    status, mappings = request("GET", f"{url}/api/v3/remotepathmapping",
+                               headers=headers)
+    if status == 200 and any(
+            m.get("host") == host
+            and os.path.normpath(m.get("remotePath", "")) == remote_path
+            and os.path.normpath(m.get("localPath", "")) == local_path
+            for m in mappings or []):
+        log(f"remote path mapping {host}: {remote_path} -> {local_path} already exists")
+        return
+    status, resp = request(
+        "POST", f"{url}/api/v3/remotepathmapping", headers=headers,
+        body={"host": host, "remotePath": remote_path,
+              "localPath": local_path})
+    if status in (200, 201):
+        log(f"added remote path mapping {host}: {remote_path} -> {local_path}")
+    else:
+        warn(f"could not add remote path mapping for {host} (HTTP {status}: {resp})")
+
+
+def migrate_root_folder(url, headers, app, old_path, new_path, items_path,
+                        editor_path, id_field, ids_field, label):
+    status, folders = request("GET", f"{url}/api/v3/rootfolder",
+                              headers=headers)
+    if status != 200 or not isinstance(folders, list):
+        return
+    old = next((f for f in folders
+                if os.path.normpath(f.get("path", "")) == old_path), None)
+    if not old:
+        return
+    status, items = request("GET", f"{url}{items_path}", headers=headers)
+    affected = []
+    if status == 200 and isinstance(items, list):
+        for item in items:
+            root = os.path.normpath(item.get("rootFolderPath", ""))
+            item_path = item.get("path", "")
+            if root == old_path or item_path.startswith(old_path.rstrip("/") + "/"):
+                affected.append(item)
+    if affected:
+        ids = [item.get(id_field) for item in affected]
+        st, resp = request("PUT", f"{url}{editor_path}", headers=headers,
+                           body={ids_field: ids, "rootFolderPath": new_path,
+                                 "moveFiles": False})
+        if st in (200, 201, 202, 204):
+            log(f"migrated {len(ids)} {label} from {old_path} to {new_path}")
+        else:
+            warn(f"could not migrate {app} {label} to {new_path} (HTTP {st}: {resp})")
+            return
+    # Only remove the old root folder if nothing still references it.
+    status, items = request("GET", f"{url}{items_path}", headers=headers)
+    remaining = []
+    if status == 200 and isinstance(items, list):
+        remaining = [
+            item for item in items
+            if os.path.normpath(item.get("rootFolderPath", "")) == old_path
+            or item.get("path", "").startswith(old_path.rstrip("/") + "/")
+        ]
+    if not remaining:
+        old_id = old.get("id")
+        st, resp = request("DELETE", f"{url}/api/v3/rootfolder/{old_id}",
+                           headers=headers)
+        if st in (200, 201, 202, 204):
+            log(f"removed old {app} root folder {old_path}")
+        else:
+            warn(f"could not remove old {app} root folder {old_path} (HTTP {st}: {resp})")
+
+
 def ensure_qbit_download_client(url, headers, app, category, share):
     status, clients = request("GET", f"{url}/api/v3/downloadclient",
                               headers=headers)
@@ -642,9 +710,16 @@ sonarr_profile = (1, "Any")
 if radarr_key and wait_app(RADARR_URL, radarr_headers):
     ensure_arr_auth(RADARR_URL, radarr_headers, "radarr", "RADARR_PASSWORD")
     enforce_1080p_limits(RADARR_URL, radarr_headers, "radarr")
-    ensure_root_folder(RADARR_URL, radarr_headers, "/movies")
+    ensure_root_folder(RADARR_URL, radarr_headers, "/data/movies")
+    migrate_root_folder(RADARR_URL, radarr_headers, "radarr", "/movies",
+                        "/data/movies", "/api/v3/movie", "/api/v3/movie/editor",
+                        "id", "movieIds", "movies")
     ensure_qbit_download_client(RADARR_URL, radarr_headers, "radarr", "radarr", None)
     ensure_sabnzbd_download_client(RADARR_URL, radarr_headers, "radarr", "radarr", sab_key)
+    ensure_remote_path_mapping(RADARR_URL, radarr_headers, "qbittorrent",
+                               "/downloads", "/data/downloads")
+    ensure_remote_path_mapping(RADARR_URL, radarr_headers, "sabnzbd",
+                               "/downloads", "/data/downloads")
     radarr_profile = pick_profile(RADARR_URL, radarr_headers)
 else:
     warn("Radarr API did not come up; skipping Radarr setup")
@@ -652,9 +727,16 @@ else:
 if sonarr_key and wait_app(SONARR_URL, sonarr_headers):
     ensure_arr_auth(SONARR_URL, sonarr_headers, "sonarr", "SONARR_PASSWORD")
     enforce_1080p_limits(SONARR_URL, sonarr_headers, "sonarr")
-    ensure_root_folder(SONARR_URL, sonarr_headers, "/tv")
+    ensure_root_folder(SONARR_URL, sonarr_headers, "/data/tv")
+    migrate_root_folder(SONARR_URL, sonarr_headers, "sonarr", "/tv",
+                        "/data/tv", "/api/v3/series", "/api/v3/series/editor",
+                        "id", "seriesIds", "series")
     ensure_qbit_download_client(SONARR_URL, sonarr_headers, "sonarr", "tv-sonarr", None)
     ensure_sabnzbd_download_client(SONARR_URL, sonarr_headers, "sonarr", "tv-sonarr", sab_key)
+    ensure_remote_path_mapping(SONARR_URL, sonarr_headers, "qbittorrent",
+                               "/downloads", "/data/downloads")
+    ensure_remote_path_mapping(SONARR_URL, sonarr_headers, "sabnzbd",
+                               "/downloads", "/data/downloads")
     sonarr_profile = pick_profile(SONARR_URL, sonarr_headers)
 else:
     warn("Sonarr API did not come up; skipping Sonarr setup")
@@ -870,9 +952,22 @@ else:
     if radarr_key:
         status, arrs = request("GET", f"{SEERR_URL}/api/v1/settings/radarr",
                                headers=seerr_headers)
-        if status == 200 and any(
-                a.get("hostname") == "radarr" for a in arrs or []):
-            log("Seerr already has Radarr configured")
+        existing = next(
+            (a for a in arrs or [] if a.get("hostname") == "radarr"), None) \
+            if status == 200 else None
+        if existing:
+            if existing.get("activeDirectory") != "/data/movies":
+                existing["activeDirectory"] = "/data/movies"
+                rid = existing.get("id")
+                st, resp = request(
+                    "PUT", f"{SEERR_URL}/api/v1/settings/radarr/{rid}",
+                    headers=seerr_headers, body=existing)
+                if st in (200, 201, 204):
+                    log("updated Seerr Radarr root path to /data/movies")
+                else:
+                    warn(f"could not update Seerr Radarr path (HTTP {st}: {resp})")
+            else:
+                log("Seerr already has Radarr configured")
         else:
             body = {
                 "name": "Radarr",
@@ -883,7 +978,7 @@ else:
                 "baseUrl": "",
                 "activeProfileId": radarr_profile[0],
                 "activeProfileName": radarr_profile[1],
-                "activeDirectory": "/movies",
+                "activeDirectory": "/data/movies",
                 "is4k": False,
                 "minimumAvailability": "Released",
                 "isDefault": True,
@@ -900,9 +995,22 @@ else:
     if sonarr_key:
         status, arrs = request("GET", f"{SEERR_URL}/api/v1/settings/sonarr",
                                headers=seerr_headers)
-        if status == 200 and any(
-                a.get("hostname") == "sonarr" for a in arrs or []):
-            log("Seerr already has Sonarr configured")
+        existing = next(
+            (a for a in arrs or [] if a.get("hostname") == "sonarr"), None) \
+            if status == 200 else None
+        if existing:
+            if existing.get("activeDirectory") != "/data/tv":
+                existing["activeDirectory"] = "/data/tv"
+                sid = existing.get("id")
+                st, resp = request(
+                    "PUT", f"{SEERR_URL}/api/v1/settings/sonarr/{sid}",
+                    headers=seerr_headers, body=existing)
+                if st in (200, 201, 204):
+                    log("updated Seerr Sonarr root path to /data/tv")
+                else:
+                    warn(f"could not update Seerr Sonarr path (HTTP {st}: {resp})")
+            else:
+                log("Seerr already has Sonarr configured")
         else:
             body = {
                 "name": "Sonarr",
@@ -913,7 +1021,7 @@ else:
                 "baseUrl": "",
                 "activeProfileId": sonarr_profile[0],
                 "activeProfileName": sonarr_profile[1],
-                "activeDirectory": "/tv",
+                "activeDirectory": "/data/tv",
                 "activeLanguageProfileId": 1,
                 "is4k": False,
                 "enableSeasonFolders": True,

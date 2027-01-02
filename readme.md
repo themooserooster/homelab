@@ -46,9 +46,11 @@ Seerr is internet-facing through the edge node (add a public DNS record for
 SABnzbd, and Prowlarr are LAN-only at Nginx (the same policy as the Pi-hole
 admin UI); add them to the SNI allowlist in [vps/nginx.conf](vps/nginx.conf)
 only if you intend to expose them remotely.
-Radarr, Sonarr, qBittorrent, and SABnzbd all mount the shared
-`${JELLYFIN_MEDIA_DIR}/downloads` directory at `/downloads` so imports use
-identical paths.
+Radarr and Sonarr mount the whole `${JELLYFIN_MEDIA_DIR}` at `/data` so
+imports from `/data/downloads` into `/data/movies` or `/data/tv` can be
+hardlinks (no duplicate storage). qBittorrent and SABnzbd still use
+`/downloads`, and Radarr/Sonarr have remote path mappings from `/downloads`
+to `/data/downloads`.
 
 Seerr runs behind Nginx with `trustProxy` and CSRF protection enabled;
 authentication endpoints (`Seerr` auth API and Jellyfin login) are rate-limited
@@ -250,10 +252,11 @@ below):
   (port 53) binds to it.
 * `JELLYFIN_MEDIA_DIR` — host directory holding the media library. Compose
   bind-mounts its `music/`, `movies/`, and `tv/` subdirectories into
-  Jellyfin, `movies/` and `tv/` into Radarr and Sonarr, and the shared
-  `downloads/` directory into both *arr apps, qBittorrent, and SABnzbd; provision.sh
-  creates them if missing. Point it at a dedicated drive or a NAS mount when
-  you have one.
+  Jellyfin, mounts the whole parent at `/data` into Radarr and Sonarr (root
+  folders `/data/movies` and `/data/tv`, allowing hardlink imports from
+  `/data/downloads`), and mounts `downloads/` at `/downloads` into
+  qBittorrent and SABnzbd; provision.sh creates them if missing. Point it at
+  a dedicated drive or a NAS mount when you have one.
 * `BACKUP_DIR` — where the daily state backup lands (see "Backups").
   Should be a different physical disk than the OS drive; the backup script
   refuses to write to the OS filesystem.
@@ -371,8 +374,9 @@ default), then:
    sets persistent credentials stored in `local/.env`
    (`QBITTORRENT_PASSWORD`; `RADARR_PASSWORD`/`SONARR_PASSWORD` when enabling
    Forms auth), enables Forms auth on Radarr/Sonarr if it is still off, adds
-   the `/movies` and `/tv` root folders and both qBittorrent (torrent) and
-   SABnzbd (Usenet) download clients to Radarr/Sonarr, sets SABnzbd WebUI
+   the `/data/movies` and `/data/tv` root folders and both qBittorrent
+   (torrent) and SABnzbd (Usenet) download clients plus `/downloads` →
+   `/data/downloads` remote path mappings, sets SABnzbd WebUI
    credentials/download paths/categories, connects Radarr/Sonarr to
    Prowlarr, enables Prowlarr auth if needed, adds Byparr as Prowlarr's
    FlareSolverr-compatible indexer proxy with the `byparr` tag, enables Seerr

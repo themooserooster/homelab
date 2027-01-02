@@ -150,9 +150,9 @@ services:
       - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:7878:7878"
     volumes:
       - ./.radarr/config:/config
-      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/movies:/movies
-      # Shared with Sonarr so both see import/download paths identically.
-      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/downloads:/downloads
+      # Mount the parent media directory once so /data/downloads and
+      # /data/movies are on the same mount and Radarr can hardlink imports.
+      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}:/data
     environment:
       - PUID=1000
       - PGID=1000
@@ -167,8 +167,8 @@ services:
       - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:8989:8989"
     volumes:
       - ./.sonarr/config:/config
-      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/tv:/tv
-      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/downloads:/downloads
+      # Single parent mount so /data/downloads and /data/tv can hardlink.
+      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}:/data
     environment:
       - PUID=1000
       - PGID=1000
