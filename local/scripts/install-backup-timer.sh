@@ -2,7 +2,7 @@
 set -eu
 
 # Install (or refresh) the daily systemd timer that backs up homelab state
-# (Jellyfin, Pi-hole, Radarr, Sonarr, Seerr, qBittorrent, SABnzbd, Wireguard keys, certs, local/.env).
+# (Jellyfin, Pi-hole, Radarr, Sonarr, Seerr, qBittorrent, SABnzbd, Prowlarr, Wireguard keys, certs, local/.env).
 # Called by ../provision.sh; can also be run standalone. Needs root —
 # uses sudo when invoked as a non-root user.
 
@@ -23,7 +23,7 @@ $SUDO chmod +x "$BACKUP_SCRIPT"
 
 $SUDO tee /etc/systemd/system/homelab-backup.service > /dev/null <<EOF
 [Unit]
-Description=Back up homelab state (Jellyfin, Pi-hole, Radarr, Sonarr, Seerr, qBittorrent, SABnzbd, Wireguard, certs, env)
+Description=Back up homelab state (Jellyfin, Pi-hole, Radarr, Sonarr, Seerr, qBittorrent, SABnzbd, Prowlarr, Wireguard, certs, env)
 Wants=network-online.target docker.service
 After=network-online.target docker.service
 

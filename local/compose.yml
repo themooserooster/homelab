@@ -118,6 +118,7 @@ services:
         ${HOMELAB_IP:?set HOMELAB_IP in local/.env} sonarr.${DOMAIN:?set DOMAIN in local/.env}
         ${HOMELAB_IP:?set HOMELAB_IP in local/.env} qbittorrent.${DOMAIN:?set DOMAIN in local/.env}
         ${HOMELAB_IP:?set HOMELAB_IP in local/.env} sabnzbd.${DOMAIN:?set DOMAIN in local/.env}
+        ${HOMELAB_IP:?set HOMELAB_IP in local/.env} prowlarr.${DOMAIN:?set DOMAIN in local/.env}
     volumes:
       - ./.pihole/etc-pihole:/etc/pihole
   seerr:
@@ -185,6 +186,20 @@ services:
     volumes:
       - ./.sabnzbd/config:/config
       - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/downloads:/downloads
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-America/Chicago}
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr@sha256:1e7ebf860496bf38d1fd2886a8589ec13b833f56f41e5a02f2ced826292673ae
+    container_name: prowlarr
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:9696:9696"
+    volumes:
+      - ./.prowlarr/config:/config
     environment:
       - PUID=1000
       - PGID=1000

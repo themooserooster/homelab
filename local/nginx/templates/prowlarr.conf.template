@@ -1,0 +1,34 @@
+# Prowlarr (indexer manager for Radarr/Sonarr)
+server {
+  listen 443 ssl;
+  server_name prowlarr.${DOMAIN};
+
+  server_tokens off;
+
+  ssl_certificate /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
+
+  add_header Strict-Transport-Security "max-age=31536000" always;
+  add_header X-Content-Type-Options "nosniff" always;
+  add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+  add_header X-Frame-Options "SAMEORIGIN" always;
+
+  # Admin UI is LAN-only (same policy as Pi-hole).
+  allow 192.168.1.0/24;
+  allow 127.0.0.1;
+  deny all;
+
+  client_max_body_size 20M;
+
+  location / {
+    proxy_pass http://prowlarr:9696;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+  }
+}

@@ -9,6 +9,7 @@ set -euo pipefail
 #   - local/.seerr/config      (Seerr database and config)
 #   - local/.qbittorrent/config (qBittorrent config/resume data)
 #   - local/.sabnzbd/config     (SABnzbd config/database)
+#   - local/.prowlarr/config    (Prowlarr database and config)
 #   - local/wireguard          (tunnel private keys)
 #   - /etc/letsencrypt         (certs + the Cloudflare API token)
 #   - local/.env               (secrets)
@@ -85,7 +86,7 @@ echo "  Destination device: $(findmnt -no SOURCE --target "$BACKUP_DIR")"
 # Stop the SQLite-backed services, copy, then start them again — on every
 # exit path (failures, TERM/INT), not just success. STACK_STOPPED is set
 # before the stop attempt so a half-completed stop is still undone.
-STOP_SERVICES=(jellyfin pihole radarr sonarr seerr qbittorrent sabnzbd)
+STOP_SERVICES=(jellyfin pihole radarr sonarr seerr qbittorrent sabnzbd prowlarr)
 STACK_STOPPED=0
 restart_stack() {
   if [ "$STACK_STOPPED" -eq 1 ]; then
@@ -162,6 +163,13 @@ else
   echo "  local/.sabnzbd/config not found, skipping."
 fi
 
+log "Copying Prowlarr config (database and settings)"
+if [ -d "$LOCAL_DIR/.prowlarr/config" ]; then
+  cp -a "$LOCAL_DIR/.prowlarr/config" "$DEST/prowlarr-config"
+else
+  echo "  local/.prowlarr/config not found, skipping."
+fi
+
 log "Copying Wireguard config (private keys)"
 if [ -d "$LOCAL_DIR/wireguard" ]; then
   cp -a "$LOCAL_DIR/wireguard" "$DEST/wireguard"
@@ -189,7 +197,7 @@ homelab state backup
 Created:   $(date -Is)
 Host:      $(hostname)
 Repo:      $LOCAL_DIR
-Services stopped during backup: jellyfin, pihole, radarr, sonarr, seerr, qbittorrent, sabnzbd
+Services stopped during backup: jellyfin, pihole, radarr, sonarr, seerr, qbittorrent, sabnzbd, prowlarr
 
 Contents -> original location:
   jellyfin-config/    $LOCAL_DIR/.jellyfin/config  (log/ and transcodes/ excluded)
@@ -199,6 +207,7 @@ Contents -> original location:
   seerr-config/       $LOCAL_DIR/.seerr/config
   qbittorrent-config/ $LOCAL_DIR/.qbittorrent/config
   sabnzbd-config/     $LOCAL_DIR/.sabnzbd/config
+  prowlarr-config/    $LOCAL_DIR/.prowlarr/config
   wireguard/          $LOCAL_DIR/wireguard        (private keys)
   letsencrypt/        /etc/letsencrypt            (cloudflare.ini: secret)
   env                 $ENV_FILE                   (secrets)
