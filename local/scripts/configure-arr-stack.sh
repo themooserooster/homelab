@@ -933,22 +933,6 @@ elif not wait_up(f"{SEERR_URL}/api/v1/status"):
     warn("Seerr API did not come up; skipping Seerr setup")
 else:
     seerr_headers = {"X-Api-Key": seerr_api_key}
-    status, net = request("GET", f"{SEERR_URL}/api/v1/settings/network",
-                          headers=seerr_headers)
-    if status == 200 and isinstance(net, dict):
-        if not net.get("trustProxy") or not net.get("csrfProtection"):
-            net["trustProxy"] = True
-            net["csrfProtection"] = True
-            status, resp = request("POST", f"{SEERR_URL}/api/v1/settings/network",
-                                   headers=seerr_headers, body=net)
-            if status in (200, 201, 204):
-                log("Seerr trustProxy and CSRF protection enabled")
-            else:
-                warn(f"could not update Seerr network settings (HTTP {status}: {resp})")
-        else:
-            log("Seerr trustProxy and CSRF protection already enabled")
-    else:
-        warn(f"could not read Seerr network settings (HTTP {status})")
     if radarr_key:
         status, arrs = request("GET", f"{SEERR_URL}/api/v1/settings/radarr",
                                headers=seerr_headers)
@@ -1060,6 +1044,24 @@ else:
         log("Seerr already initialized with Jellyfin")
     else:
         log("Seerr still needs Jellyfin onboarding in the browser, then re-run this script")
+    # Enable CSRF last, after the settings updates above (which use the API
+    # key and would otherwise require a CSRF token).
+    status, net = request("GET", f"{SEERR_URL}/api/v1/settings/network",
+                          headers=seerr_headers)
+    if status == 200 and isinstance(net, dict):
+        if not net.get("trustProxy") or not net.get("csrfProtection"):
+            net["trustProxy"] = True
+            net["csrfProtection"] = True
+            status, resp = request("POST", f"{SEERR_URL}/api/v1/settings/network",
+                                   headers=seerr_headers, body=net)
+            if status in (200, 201, 204):
+                log("Seerr trustProxy and CSRF protection enabled")
+            else:
+                warn(f"could not update Seerr network settings (HTTP {status}: {resp})")
+        else:
+            log("Seerr trustProxy and CSRF protection already enabled")
+    else:
+        warn(f"could not read Seerr network settings (HTTP {status})")
 PY
 
 # Apps rewrite their config files with the process umask; re-assert private
