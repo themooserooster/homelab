@@ -504,6 +504,72 @@ def ensure_sabnzbd_download_client(url, headers, app, category, api_key):
         warn(f"could not add SABnzbd to {app} (HTTP {status}: {resp})")
 
 
+def enforce_1080p_limits(url, headers, app):
+    # Cap 1080p releases at 25 MB/min = ~1.5 GB/hour.
+    status, definitions = request("GET", f"{url}/api/v3/qualitydefinition",
+                                  headers=headers)
+    if status == 200 and isinstance(definitions, list):
+        changed_count = 0
+        for definition in definitions:
+            qname = (definition.get("quality") or {}).get("name", "")
+            if "1080p" not in qname:
+                continue
+            if (definition.get("minSize") != 0
+                    or definition.get("preferredSize") != 20
+                    or definition.get("maxSize") != 25):
+                definition["minSize"] = 0
+                definition["preferredSize"] = 20
+                definition["maxSize"] = 25
+                did = definition.get("id")
+                st, resp = request(
+                    "PUT", f"{url}/api/v3/qualitydefinition/{did}",
+                    headers=headers, body=definition)
+                if st in (200, 201, 202, 204):
+                    changed_count += 1
+                else:
+                    warn(f"could not update {app} quality definition {qname} (HTTP {st}: {resp})")
+        log(f"{app} 1080p size cap set to 25 MB/min (~1.5 GB/hour)")
+
+    def allowed_name(name):
+        return "1080p" in name and "remux" not in name.lower()
+
+    status, profiles = request("GET", f"{url}/api/v3/qualityprofile",
+                               headers=headers)
+    if status != 200 or not isinstance(profiles, list):
+        warn(f"could not read {app} quality profiles")
+        return
+    hd_profile = next(
+        (p for p in profiles if p.get("name") == "HD-1080p"), None)
+    ref_cutoff = hd_profile.get("cutoff") if hd_profile else None
+    for profile in profiles:
+        before = json.dumps(profile.get("items"))
+        cutoff_changed = False
+        for item in profile.get("items", []):
+            children = item.get("items") or []
+            if children:
+                child_allowed = False
+                for child in children:
+                    cname = (child.get("quality") or {}).get("name", "")
+                    child["allowed"] = allowed_name(cname)
+                    if child["allowed"]:
+                        child_allowed = True
+                item["allowed"] = child_allowed
+            else:
+                qname = (item.get("quality") or {}).get("name", "")
+                item["allowed"] = allowed_name(qname)
+        if ref_cutoff is not None and profile.get("cutoff") != ref_cutoff:
+            profile["cutoff"] = ref_cutoff
+            cutoff_changed = True
+        if json.dumps(profile.get("items")) != before or cutoff_changed:
+            pid = profile.get("id")
+            st, resp = request(
+                "PUT", f"{url}/api/v3/qualityprofile/{pid}",
+                headers=headers, body=profile)
+            if st not in (200, 201, 202, 204):
+                warn(f"could not update {app} profile {profile.get('name')} (HTTP {st}: {resp})")
+    log(f"{app} quality profiles restricted to 1080p (remux/4K/720p disabled)")
+
+
 def pick_profile(url, headers):
     status, profiles = request("GET", f"{url}/api/v3/qualityprofile",
                                headers=headers)
@@ -575,6 +641,7 @@ sonarr_profile = (1, "Any")
 
 if radarr_key and wait_app(RADARR_URL, radarr_headers):
     ensure_arr_auth(RADARR_URL, radarr_headers, "radarr", "RADARR_PASSWORD")
+    enforce_1080p_limits(RADARR_URL, radarr_headers, "radarr")
     ensure_root_folder(RADARR_URL, radarr_headers, "/movies")
     ensure_qbit_download_client(RADARR_URL, radarr_headers, "radarr", "radarr", None)
     ensure_sabnzbd_download_client(RADARR_URL, radarr_headers, "radarr", "radarr", sab_key)
@@ -584,6 +651,7 @@ else:
 
 if sonarr_key and wait_app(SONARR_URL, sonarr_headers):
     ensure_arr_auth(SONARR_URL, sonarr_headers, "sonarr", "SONARR_PASSWORD")
+    enforce_1080p_limits(SONARR_URL, sonarr_headers, "sonarr")
     ensure_root_folder(SONARR_URL, sonarr_headers, "/tv")
     ensure_qbit_download_client(SONARR_URL, sonarr_headers, "sonarr", "tv-sonarr", None)
     ensure_sabnzbd_download_client(SONARR_URL, sonarr_headers, "sonarr", "tv-sonarr", sab_key)
