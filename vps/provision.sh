@@ -50,6 +50,11 @@ if ! id -u "$ADMIN_USER" >/dev/null 2>&1; then
   useradd --create-home --shell /bin/bash "$ADMIN_USER"
 fi
 usermod -aG sudo "$ADMIN_USER"
+# Key-only admin account; allow sudo like the cloud image's default admin.
+install -d -m 0750 /etc/sudoers.d
+printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$ADMIN_USER" > "/etc/sudoers.d/90-$ADMIN_USER"
+chmod 0440 "/etc/sudoers.d/90-$ADMIN_USER"
+visudo -cf "/etc/sudoers.d/90-$ADMIN_USER" >/dev/null
 
 # Install the invoking user's public keys BEFORE disabling password auth, so
 # key logins work the moment sshd reloads with the hardened config.
