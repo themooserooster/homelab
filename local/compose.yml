@@ -204,15 +204,15 @@ services:
       - PUID=1000
       - PGID=1000
       - TZ=${TZ:-America/Chicago}
-  flaresolverr:
+  byparr:
     # Internal helper for Prowlarr to solve Cloudflare challenges on
-    # protected indexers. Not published on the host.
-    image: ghcr.io/flaresolverr/flaresolverr@sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767
-    container_name: flaresolverr
+    # protected indexers (FlareSolverr-compatible API). Not published.
+    image: ghcr.io/thephaseless/byparr@sha256:c66fa161187b8fa527bfad7eefa2647ea1c553f77df68cbffd6fe83366d1787b
+    container_name: byparr
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
-    shm_size: "512mb"
+    shm_size: "1gb"
     environment:
       - LOG_LEVEL=info
       - TZ=${TZ:-America/Chicago}

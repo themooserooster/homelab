@@ -661,13 +661,33 @@ def ensure_prowlarr_application(url, headers, app, base_url, api_key):
 
 
 def ensure_flaresolverr_proxy(url, headers):
+    # Byparr exposes the same /v1 API as FlareSolverr, so Prowlarr uses its
+    # FlareSolverr proxy type. Prowlarr only applies a proxy to indexers
+    # sharing a tag with it.
+    tag_label = "byparr"
+    status, tags = request("GET", f"{url}/api/v1/tag", headers=headers)
+    tag = None
+    if status == 200 and isinstance(tags, list):
+        tag = next(
+            (t for t in tags
+             if str(t.get("label", "")).lower() == tag_label), None)
+    if not tag:
+        status, resp = request("POST", f"{url}/api/v1/tag",
+                               headers=headers, body={"label": tag_label})
+        if status not in (200, 201) or not isinstance(resp, dict):
+            warn(f"could not create Prowlarr tag {tag_label} (HTTP {status}: {resp})")
+            return
+        tag = resp
+    tag_id = tag.get("id")
+
     status, proxies = request("GET", f"{url}/api/v1/indexerproxy",
                               headers=headers)
-    if status == 200 and any(
-            p.get("implementation") == "FlareSolverr"
-            for p in proxies or []):
-        log("Prowlarr already has FlareSolverr configured")
-        return
+    existing = None
+    if status == 200 and isinstance(proxies, list):
+        existing = next(
+            (p for p in proxies
+             if p.get("implementation") == "FlareSolverr"), None)
+
     status, schema = request("GET", f"{url}/api/v1/indexerproxy/schema",
                              headers=headers)
     template = None
@@ -676,28 +696,29 @@ def ensure_flaresolverr_proxy(url, headers):
             (s for s in schema or []
              if s.get("implementation") == "FlareSolverr"), None)
     if not template:
-        warn("could not read Prowlarr FlareSolverr schema")
+        warn("could not read Prowlarr FlareSolverr/Byparr schema")
         return
-    payload = dict(template)
-    payload.pop("id", None)
+
+    payload = dict(existing or template)
     payload.pop("presets", None)
     payload.update({
-        "name": "FlareSolverr",
+        "name": "Byparr",
         "implementation": "FlareSolverr",
         "implementationName": "FlareSolverr",
         "configContract": "FlareSolverrSettings",
-        "tags": [],
+        "tags": [tag_id] if tag_id is not None else [],
     })
     fields = []
     for field in payload.get("fields", []):
         field = dict(field)
         if field.get("name") == "host":
-            field["value"] = "http://flaresolverr:8191/"
+            field["value"] = "http://byparr:8191/"
         elif field.get("name") == "requestTimeout":
-            field["value"] = 60
+            field["value"] = 120
         fields.append(field)
     payload["fields"] = fields
-    # FlareSolverr may still be starting Chromium; retry the connection test.
+
+    # Byparr may still be starting its browser; retry the connection test.
     deadline = time.time() + WAIT_SECONDS
     test_ok = False
     while time.time() < deadline:
@@ -708,14 +729,23 @@ def ensure_flaresolverr_proxy(url, headers):
             break
         time.sleep(3)
     if not test_ok:
-        warn("Prowlarr FlareSolverr connection test failed; skipping proxy")
+        warn("Prowlarr Byparr connection test failed; skipping proxy")
         return
-    status, resp = request("POST", f"{url}/api/v1/indexerproxy",
-                           headers=headers, body=payload)
-    if status in (200, 201):
-        log("connected FlareSolverr to Prowlarr")
+    if existing and existing.get("id") is not None:
+        proxy_id = existing["id"]
+        status, resp = request("PUT", f"{url}/api/v1/indexerproxy/{proxy_id}",
+                               headers=headers, body=payload)
+        if status in (200, 201, 202, 204):
+            log("updated Prowlarr indexer proxy to Byparr (tag: byparr)")
+        else:
+            warn(f"could not update Prowlarr Byparr proxy (HTTP {status}: {resp})")
     else:
-        warn(f"could not add FlareSolverr to Prowlarr (HTTP {status}: {resp})")
+        status, resp = request("POST", f"{url}/api/v1/indexerproxy",
+                               headers=headers, body=payload)
+        if status in (200, 201):
+            log("connected Byparr to Prowlarr (tag: byparr)")
+        else:
+            warn(f"could not add Byparr to Prowlarr (HTTP {status}: {resp})")
 
 
 if prowlarr_key and wait_app(PROWLARR_URL, prowlarr_headers, "v1"):
