@@ -256,7 +256,7 @@ ufw allow from "$WG_CIDR" to any port 22 proto tcp
 # Wireguard tunnel to TCP 80/443; only the all-interfaces ports (22, 80,
 # 443, 51820/udp) get tunnel rules.
 log "Allowing app ports from $LAN_CIDR"
-for port in 80 443 8096 8083 5055 7878 8989 8080; do
+for port in 80 443 8096 8083 5055 7878 8989 8080 8081; do
   ufw allow from "$LAN_CIDR" to any port "$port" proto tcp
 done
 ufw allow from "$LAN_CIDR" to any port 53 proto tcp
@@ -429,13 +429,16 @@ chown -R "$INVOKING_USER:$INVOKING_USER" "$JELLYFIN_MEDIA_DIR"
 # App config directories. Seerr's image runs as the non-root node user
 # (UID/GID 1000) and would otherwise fail to write a root-owned bind mount.
 mkdir -p "$LOCAL_DIR/.seerr/config" "$LOCAL_DIR/.radarr/config" \
-  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"
+  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config" \
+  "$LOCAL_DIR/.sabnzbd/config"
 chown -R 1000:1000 "$LOCAL_DIR/.seerr/config"
 chown -R "$INVOKING_USER:$INVOKING_USER" "$LOCAL_DIR/.radarr/config" \
-  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"
+  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config" \
+  "$LOCAL_DIR/.sabnzbd/config"
 # App configs hold API keys/password hashes; keep them private to the owner.
 chmod -R u+rwX,go-rwx "$LOCAL_DIR/.seerr/config" "$LOCAL_DIR/.radarr/config" \
-  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"
+  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config" \
+  "$LOCAL_DIR/.sabnzbd/config"
 
 # ------------------------------------------------- Cert renewal timer -----
 log "Installing cert renewal systemd units"

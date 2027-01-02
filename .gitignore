@@ -4,6 +4,7 @@
 **/.sonarr/
 **/.seerr/
 **/.qbittorrent/
+**/.sabnzbd/
 
 # Env files hold secrets — never commit them. Copy .env.example to .env instead.
 .env**

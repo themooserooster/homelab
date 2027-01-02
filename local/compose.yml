@@ -117,6 +117,7 @@ services:
         ${HOMELAB_IP:?set HOMELAB_IP in local/.env} radarr.${DOMAIN:?set DOMAIN in local/.env}
         ${HOMELAB_IP:?set HOMELAB_IP in local/.env} sonarr.${DOMAIN:?set DOMAIN in local/.env}
         ${HOMELAB_IP:?set HOMELAB_IP in local/.env} qbittorrent.${DOMAIN:?set DOMAIN in local/.env}
+        ${HOMELAB_IP:?set HOMELAB_IP in local/.env} sabnzbd.${DOMAIN:?set DOMAIN in local/.env}
     volumes:
       - ./.pihole/etc-pihole:/etc/pihole
   seerr:
@@ -166,6 +167,23 @@ services:
     volumes:
       - ./.sonarr/config:/config
       - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/tv:/tv
+      - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/downloads:/downloads
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-America/Chicago}
+  sabnzbd:
+    image: lscr.io/linuxserver/sabnzbd@sha256:dfadf85afbfbc13e93454e6f281cfdfc0ede61f91430274c095d35905862466b
+    container_name: sabnzbd
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # SABnzbd's WebUI listens on 8080 inside the container; 8080 is
+      # already used by qBittorrent/gluetun, so publish it on 8081 instead.
+      - "${HOMELAB_IP:?set HOMELAB_IP in local/.env}:8081:8080"
+    volumes:
+      - ./.sabnzbd/config:/config
       - ${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}/downloads:/downloads
     environment:
       - PUID=1000
