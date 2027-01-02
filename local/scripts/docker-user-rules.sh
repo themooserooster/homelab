@@ -9,8 +9,10 @@ set -euo pipefail
 #   - established/related traffic (responses in both directions)
 #   - traffic originating from a Docker bridge (docker0, br-*): container
 #     egress to the internet and container-to-container traffic
-#   - traffic sourced from the LAN or Wireguard tunnel: clients reaching
-#     published ports
+#   - traffic sourced from the LAN: clients reaching published ports
+#   - traffic sourced from the Wireguard tunnel to TCP 80/443 only: the
+#     edge Nginx proxy reaching the home web proxy. Other published ports
+#     (admin UIs) are not exposed to the tunnel.
 # and DROP everything else — new inbound connections from beyond the
 # LAN/tunnel.
 #
@@ -40,7 +42,7 @@ RULES=(
   "-i docker0 -j RETURN"
   "-i br-+ -j RETURN"
   "-s $LAN_CIDR -j RETURN"
-  "-s $WG_CIDR -j RETURN"
+  "-s $WG_CIDR -p tcp -m multiport --dports 80,443 -j RETURN"
   "-j DROP"
 )
 

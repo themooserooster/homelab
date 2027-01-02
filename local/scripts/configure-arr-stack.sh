@@ -324,6 +324,35 @@ def pick_profile(url, headers):
     return 1, "Any"
 
 
+def ensure_arr_auth(url, headers, app, env_key):
+    status, host = request("GET", f"{url}/api/v3/config/host", headers=headers)
+    if status != 200 or not isinstance(host, dict):
+        warn(f"could not read {app} host config")
+        return
+    method = str(host.get("authenticationMethod", "")).lower()
+    if method == "forms":
+        log(f"{app} authentication already enabled (Forms)")
+        return
+    password = read_env_value(env_key)
+    if not password:
+        password = secrets.token_urlsafe(24)
+        set_env_value(
+            env_key, password,
+            f"# {app.capitalize()} WebUI password (configured for the *arr stack)",
+        )
+    host["authenticationMethod"] = "forms"
+    host["authenticationRequired"] = "enabled"
+    host["username"] = "stevo"
+    host["password"] = password
+    host["passwordConfirmation"] = password
+    status, resp = request("PUT", f"{url}/api/v3/config/host",
+                           headers=headers, body=host)
+    if status in (200, 202, 204):
+        log(f"{app} Forms authentication enabled (saved to local/.env as {env_key})")
+    else:
+        warn(f"could not enable {app} authentication (HTTP {status}: {resp})")
+
+
 radarr_key = read_api_key(os.path.join(LOCAL_DIR, ".radarr", "config", "config.xml"))
 sonarr_key = read_api_key(os.path.join(LOCAL_DIR, ".sonarr", "config", "config.xml"))
 radarr_headers = {"X-Api-Key": radarr_key} if radarr_key else {}
@@ -333,6 +362,7 @@ radarr_profile = (1, "Any")
 sonarr_profile = (1, "Any")
 
 if radarr_key and wait_app(RADARR_URL, radarr_headers):
+    ensure_arr_auth(RADARR_URL, radarr_headers, "radarr", "RADARR_PASSWORD")
     ensure_root_folder(RADARR_URL, radarr_headers, "/movies")
     ensure_qbit_download_client(RADARR_URL, radarr_headers, "radarr", "radarr", None)
     radarr_profile = pick_profile(RADARR_URL, radarr_headers)
@@ -340,6 +370,7 @@ else:
     warn("Radarr API did not come up; skipping Radarr setup")
 
 if sonarr_key and wait_app(SONARR_URL, sonarr_headers):
+    ensure_arr_auth(SONARR_URL, sonarr_headers, "sonarr", "SONARR_PASSWORD")
     ensure_root_folder(SONARR_URL, sonarr_headers, "/tv")
     ensure_qbit_download_client(SONARR_URL, sonarr_headers, "sonarr", "tv-sonarr", None)
     sonarr_profile = pick_profile(SONARR_URL, sonarr_headers)
@@ -368,6 +399,22 @@ elif not wait_up(f"{SEERR_URL}/api/v1/status"):
     warn("Seerr API did not come up; skipping Seerr setup")
 else:
     seerr_headers = {"X-Api-Key": seerr_api_key}
+    status, net = request("GET", f"{SEERR_URL}/api/v1/settings/network",
+                          headers=seerr_headers)
+    if status == 200 and isinstance(net, dict):
+        if not net.get("trustProxy") or not net.get("csrfProtection"):
+            net["trustProxy"] = True
+            net["csrfProtection"] = True
+            status, resp = request("POST", f"{SEERR_URL}/api/v1/settings/network",
+                                   headers=seerr_headers, body=net)
+            if status in (200, 201, 204):
+                log("Seerr trustProxy and CSRF protection enabled")
+            else:
+                warn(f"could not update Seerr network settings (HTTP {status}: {resp})")
+        else:
+            log("Seerr trustProxy and CSRF protection already enabled")
+    else:
+        warn(f"could not read Seerr network settings (HTTP {status})")
     if radarr_key:
         status, arrs = request("GET", f"{SEERR_URL}/api/v1/settings/radarr",
                                headers=seerr_headers)

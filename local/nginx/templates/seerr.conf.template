@@ -25,10 +25,12 @@ server {
   client_max_body_size 20M;
 
   location / {
+    limit_req zone=auth_limit burst=10 nodelay;
     proxy_pass http://seerr:5055;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # Overwrite (don't append to) X-Forwarded-For so clients cannot spoof it.
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Forwarded-Proto https;
 
     proxy_http_version 1.1;

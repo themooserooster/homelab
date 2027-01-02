@@ -252,8 +252,9 @@ ufw allow from "$WG_CIDR" to any port 22 proto tcp
 # chain, so those rules are belt and braces). Pi-hole runs host-networked
 # (it is the LAN's DHCP server, and DHCP can't traverse the bridge), so
 # UFW is the real gate for 53, 67, and 8083. The app ports stay bound to
-# HOMELAB_IP in compose.yml, so the tunnel can't reach them; only the
-# all-interfaces ports (22, 80, 443, 51820/udp) get tunnel rules.
+# HOMELAB_IP in compose.yml, and the DOCKER-USER rules only allow the
+# Wireguard tunnel to TCP 80/443; only the all-interfaces ports (22, 80,
+# 443, 51820/udp) get tunnel rules.
 log "Allowing app ports from $LAN_CIDR"
 for port in 80 443 8096 8083 5055 7878 8989 8080; do
   ufw allow from "$LAN_CIDR" to any port "$port" proto tcp
@@ -334,8 +335,29 @@ log "Enabling daily unattended upgrades"
 tee /etc/apt/apt.conf.d/52-homelab-auto-upgrades > /dev/null <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+# Also auto-install -updates (not just -security) and clean old kernels.
+tee /etc/apt/apt.conf.d/51-homelab-unattended-upgrades > /dev/null <<'EOF'
+Unattended-Upgrade::Allowed-Origins {
+        "${distro_id}:${distro_codename}-updates";
+};
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "false";
 EOF
 systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+
+# --------------------------------------------------------------- Samba -----
+# Samba is optional on the home node (media share). If it exists, enforce a
+# modern protocol floor and mandatory signing; leave guest access disabled.
+if [ -f /etc/samba/smb.conf ] && command -v smbd >/dev/null 2>&1; then
+  if ! grep -q "homelab hardening" /etc/samba/smb.conf; then
+    log "Hardening Samba (SMB2.1+, mandatory signing)"
+    sed -i '/^\[global\]/a # homelab hardening\n   server min protocol = SMB2_10\n   server signing = mandatory' /etc/samba/smb.conf
+  fi
+  systemctl reload smbd 2>/dev/null || true
+fi
 
 # ---------------------------------------------------------------- Docker ---
 log "Installing Docker Engine and compose plugin"
@@ -410,6 +432,9 @@ mkdir -p "$LOCAL_DIR/.seerr/config" "$LOCAL_DIR/.radarr/config" \
   "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"
 chown -R 1000:1000 "$LOCAL_DIR/.seerr/config"
 chown -R "$INVOKING_USER:$INVOKING_USER" "$LOCAL_DIR/.radarr/config" \
+  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"
+# App configs hold API keys/password hashes; keep them private to the owner.
+chmod -R u+rwX,go-rwx "$LOCAL_DIR/.seerr/config" "$LOCAL_DIR/.radarr/config" \
   "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"
 
 # ------------------------------------------------- Cert renewal timer -----

@@ -18,10 +18,11 @@ server {
   proxy_buffering off;
 
   location / {
+    limit_req zone=auth_limit burst=10 nodelay;
     proxy_pass http://jellyfin:8096;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Forwarded-Proto https;
 
     # Websockets (remote session control, live TV, item refresh).

@@ -36,12 +36,20 @@ fi
 
 # $USER is "root" under sudo; these refer to the invoking user.
 INVOKING_USER="${SUDO_USER:-$USER}"
+# Non-root administrator account for SSH (root login is disabled below).
+ADMIN_USER="${EDGE_ADMIN_USER:-homelab}"
 
 # ----------------------------------------------------------- SSH and base --
 log "Installing OpenSSH Server, UFW, fail2ban, unattended-upgrades, and Wireguard tools"
 apt-get update
-apt-get install -y openssh-server ufw fail2ban unattended-upgrades ca-certificates curl wireguard-tools
+apt-get install -y openssh-server ufw fail2ban unattended-upgrades sudo ca-certificates curl wireguard-tools
 systemctl enable --now ssh
+
+if ! id -u "$ADMIN_USER" >/dev/null 2>&1; then
+  log "Creating admin user $ADMIN_USER"
+  useradd --create-home --shell /bin/bash "$ADMIN_USER"
+fi
+usermod -aG sudo "$ADMIN_USER"
 
 # Install the invoking user's public keys BEFORE disabling password auth, so
 # key logins work the moment sshd reloads with the hardened config.
@@ -100,30 +108,54 @@ fi
 # Harden SSH: key-only auth. Cloud images often start with root + an injected
 # key, so when the invoking user is root keep key-only root login (rather than
 # disabling it and locking everyone out); for a regular user, disable root.
-log "Hardening SSH (key-only auth)"
+# Mirror SSH keys into the non-root admin account before disabling root login.
+ADMIN_HOME="$(getent passwd "$ADMIN_USER" | cut -d: -f6)"
+ADMIN_SSH_DIR="$ADMIN_HOME/.ssh"
+ADMIN_AUTH_KEYS="$ADMIN_SSH_DIR/authorized_keys"
+if [ -z "$ADMIN_HOME" ] || [ ! -d "$ADMIN_HOME" ]; then
+  echo "ERROR: cannot determine the home directory of $ADMIN_USER." >&2
+  exit 1
+fi
+mkdir -p "$ADMIN_SSH_DIR"
+chown "$ADMIN_USER:$ADMIN_USER" "$ADMIN_SSH_DIR"
+chmod 0700 "$ADMIN_SSH_DIR"
+if [ ! -f "$ADMIN_AUTH_KEYS" ]; then
+  ( umask 077; : > "$ADMIN_AUTH_KEYS" )
+fi
+chown "$ADMIN_USER:$ADMIN_USER" "$ADMIN_AUTH_KEYS"
+chmod 0600 "$ADMIN_AUTH_KEYS"
+if [ "$ADMIN_USER" != "$INVOKING_USER" ] && [ -f "$AUTH_KEYS" ]; then
+  while IFS= read -r SSH_KEY; do
+    [ -n "$SSH_KEY" ] || continue
+    case "$SSH_KEY" in \#*) continue ;; esac
+    if ! grep -qxF -- "$SSH_KEY" "$ADMIN_AUTH_KEYS"; then
+      printf '%s\n' "$SSH_KEY" >> "$ADMIN_AUTH_KEYS"
+    fi
+  done < <(grep -v -e '^$' -e '^#' "$AUTH_KEYS" || true)
+fi
+admin_has_keys() {
+  [ -f "$ADMIN_AUTH_KEYS" ] && grep -qv -e '^$' -e '^#' "$ADMIN_AUTH_KEYS"
+}
+
+log "Hardening SSH (key-only auth, no root login)"
 # First value wins in OpenSSH, and sshd_config.d/*.conf is included in
 # lexical order. Use 10-* so cloud-init's 50-cloud-init.conf cannot override
 # PasswordAuthentication, and remove the old 90-* name if present.
 install -d -m 0755 /etc/ssh/sshd_config.d
 rm -f /etc/ssh/sshd_config.d/90-homelab-edge.conf
-if [ "$INVOKING_USER" = "root" ]; then
-  ROOT_LOGIN="prohibit-password"
-else
-  ROOT_LOGIN="no"
-fi
-if has_keys; then
-  tee /etc/ssh/sshd_config.d/10-homelab-edge.conf > /dev/null <<EOF
+if admin_has_keys; then
+  tee /etc/ssh/sshd_config.d/10-homelab-edge.conf > /dev/null <<'EOF'
 PasswordAuthentication no
-PermitRootLogin $ROOT_LOGIN
+PermitRootLogin no
 PubkeyAuthentication yes
 KbdInteractiveAuthentication no
 X11Forwarding no
 EOF
 else
-  echo "WARNING: no public keys in $AUTH_KEYS — leaving password"
-  echo "authentication enabled to avoid a lockout."
-  tee /etc/ssh/sshd_config.d/10-homelab-edge.conf > /dev/null <<EOF
-PermitRootLogin $ROOT_LOGIN
+  echo "WARNING: no public keys in $ADMIN_AUTH_KEYS — leaving root"
+  echo "login available and password authentication enabled to avoid a lockout."
+  tee /etc/ssh/sshd_config.d/10-homelab-edge.conf > /dev/null <<'EOF'
+PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 KbdInteractiveAuthentication no
 X11Forwarding no
@@ -165,6 +197,16 @@ log "Enabling daily unattended upgrades"
 tee /etc/apt/apt.conf.d/52-homelab-auto-upgrades > /dev/null <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+# Also auto-install -updates (not just -security) and clean old kernels.
+tee /etc/apt/apt.conf.d/51-homelab-unattended-upgrades > /dev/null <<'EOF'
+Unattended-Upgrade::Allowed-Origins {
+        "${distro_id}:${distro_codename}-updates";
+};
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "false";
 EOF
 systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
 
@@ -187,10 +229,13 @@ https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_C
     docker-buildx-plugin docker-compose-plugin
 fi
 
-if ! id -nG "$INVOKING_USER" | grep -qw docker; then
-  log "Adding $INVOKING_USER to the docker group (takes effect on next login)"
-  usermod -aG docker "$INVOKING_USER"
-fi
+for user in "$INVOKING_USER" "$ADMIN_USER"; do
+  [ "$user" = "root" ] && continue
+  if ! id -nG "$user" | grep -qw docker; then
+    log "Adding $user to the docker group (takes effect on next login)"
+    usermod -aG docker "$user"
+  fi
+done
 
 # Bound Docker's json-file logs so a noisy container cannot fill the OS disk.
 if [ ! -f /etc/docker/daemon.json ]; then
@@ -322,6 +367,7 @@ Then apply it on the home node:
   cd /opt/homelab/local && docker compose up -d wireguard
 
 Checks:
+  - SSH (non-root):    ssh ${ADMIN_USER}@${EDGE_IP}
   - Edge stack:        docker compose -f $VPS_DIR/compose.yml ps
   - Tunnel handshakes: docker exec wireguard wg show
   - Home node reach:   (on the home node) ping 10.0.0.2
