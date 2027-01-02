@@ -95,6 +95,11 @@ restart_stack() {
       echo "         cd $LOCAL_DIR && docker compose start ${STOP_SERVICES[*]}" >&2
       return 1
     fi
+    # Restarted containers may get new bridge IPs; make Nginx resolve the
+    # upstream names again instead of returning 502 from cached IPs.
+    if ! (cd "$LOCAL_DIR" && docker compose restart nginx); then
+      echo "WARNING: could not restart nginx after the backup; reload it manually." >&2
+    fi
   fi
 }
 trap 'restart_stack || exit 1' EXIT
