@@ -329,34 +329,54 @@ def ensure_arr_auth(url, headers, app, env_key):
     if status != 200 or not isinstance(host, dict):
         warn(f"could not read {app} host config")
         return
+    changed = False
     method = str(host.get("authenticationMethod", "")).lower()
     if method == "forms":
         log(f"{app} authentication already enabled (Forms)")
-        return
-    password = read_env_value(env_key)
-    if not password:
-        password = secrets.token_urlsafe(24)
-        set_env_value(
-            env_key, password,
-            f"# {app.capitalize()} WebUI password (configured for the *arr stack)",
-        )
-    host["authenticationMethod"] = "forms"
-    host["authenticationRequired"] = "enabled"
-    host["username"] = "stevo"
-    host["password"] = password
-    host["passwordConfirmation"] = password
-    status, resp = request("PUT", f"{url}/api/v3/config/host",
-                           headers=headers, body=host)
-    if status in (200, 202, 204):
-        log(f"{app} Forms authentication enabled (saved to local/.env as {env_key})")
     else:
-        warn(f"could not enable {app} authentication (HTTP {status}: {resp})")
+        password = read_env_value(env_key)
+        if not password:
+            password = secrets.token_urlsafe(24)
+            set_env_value(
+                env_key, password,
+                f"# {app.capitalize()} WebUI password (configured for the *arr stack)",
+            )
+        host["authenticationMethod"] = "forms"
+        host["authenticationRequired"] = "enabled"
+        host["username"] = "stevo"
+        host["password"] = password
+        host["passwordConfirmation"] = password
+        changed = True
+    # Allow the public hostname, the compose service name (for Seerr),
+    # the LAN IP, and localhost while keeping host-header filtering enabled.
+    allowed = [h.strip() for h in str(host.get("allowedHosts", "")).split(",")
+               if h.strip()]
+    for needed in (f"*.{DOMAIN}", app, HOMELAB_IP, "localhost"):
+        if needed not in allowed:
+            allowed.append(needed)
+            changed = True
+    if changed:
+        host["allowedHosts"] = ",".join(allowed)
+        status, resp = request("PUT", f"{url}/api/v3/config/host",
+                               headers=headers, body=host)
+        if status in (200, 202, 204):
+            if method != "forms":
+                log(f"{app} Forms authentication enabled (saved to local/.env as {env_key})")
+            log(f"{app} allowed hosts updated")
+        else:
+            warn(f"could not update {app} host config (HTTP {status}: {resp})")
+    else:
+        log(f"{app} host config already hardened")
 
 
 radarr_key = read_api_key(os.path.join(LOCAL_DIR, ".radarr", "config", "config.xml"))
 sonarr_key = read_api_key(os.path.join(LOCAL_DIR, ".sonarr", "config", "config.xml"))
-radarr_headers = {"X-Api-Key": radarr_key} if radarr_key else {}
-sonarr_headers = {"X-Api-Key": sonarr_key} if sonarr_key else {}
+# Send an always-allowed Host header so API calls still work once host-header
+# filtering (AllowedHosts) is enabled.
+radarr_headers = (
+    {"X-Api-Key": radarr_key, "Host": f"radarr.{DOMAIN}"} if radarr_key else {})
+sonarr_headers = (
+    {"X-Api-Key": sonarr_key, "Host": f"sonarr.{DOMAIN}"} if sonarr_key else {})
 
 radarr_profile = (1, "Any")
 sonarr_profile = (1, "Any")
