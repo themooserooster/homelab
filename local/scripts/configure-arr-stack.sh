@@ -339,11 +339,11 @@ def read_api_key(config_path):
     return None
 
 
-def wait_app(url, headers):
+def wait_app(url, headers, api_version="v3"):
     deadline = time.time() + WAIT_SECONDS
     while time.time() < deadline:
         try:
-            status, _ = request("GET", f"{url}/api/v3/system/status",
+            status, _ = request("GET", f"{url}/api/{api_version}/system/status",
                                 headers=headers)
             if status == 200:
                 return True
@@ -511,8 +511,9 @@ def pick_profile(url, headers):
     return 1, "Any"
 
 
-def ensure_arr_auth(url, headers, app, env_key):
-    status, host = request("GET", f"{url}/api/v3/config/host", headers=headers)
+def ensure_arr_auth(url, headers, app, env_key, api_version="v3"):
+    status, host = request("GET", f"{url}/api/{api_version}/config/host",
+                           headers=headers)
     if status != 200 or not isinstance(host, dict):
         warn(f"could not read {app} host config")
         return
@@ -544,7 +545,7 @@ def ensure_arr_auth(url, headers, app, env_key):
             changed = True
     if changed:
         host["allowedHosts"] = ",".join(allowed)
-        status, resp = request("PUT", f"{url}/api/v3/config/host",
+        status, resp = request("PUT", f"{url}/api/{api_version}/config/host",
                                headers=headers, body=host)
         if status in (200, 202, 204):
             if method != "forms":
@@ -585,6 +586,87 @@ if sonarr_key and wait_app(SONARR_URL, sonarr_headers):
     sonarr_profile = pick_profile(SONARR_URL, sonarr_headers)
 else:
     warn("Sonarr API did not come up; skipping Sonarr setup")
+
+
+# ---------------------------------------------------------------- Prowlarr --
+PROWLARR_URL = f"http://{HOMELAB_IP}:9696"
+prowlarr_key = read_api_key(
+    os.path.join(LOCAL_DIR, ".prowlarr", "config", "config.xml"))
+prowlarr_headers = (
+    {"X-Api-Key": prowlarr_key, "Host": f"prowlarr.{DOMAIN}"}
+    if prowlarr_key else {})
+
+
+def ensure_prowlarr_application(url, headers, app, base_url, api_key):
+    status, apps = request("GET", f"{url}/api/v1/applications",
+                           headers=headers)
+    if status == 200 and any(
+            a.get("name") == app or a.get("implementation") == app
+            for a in apps or []):
+        log(f"Prowlarr already has {app} configured")
+        return
+    if not api_key:
+        warn(f"skipping Prowlarr {app} (missing {app} API key)")
+        return
+    status, schema = request("GET", f"{url}/api/v1/applications/schema",
+                             headers=headers)
+    template = None
+    if status == 200:
+        template = next(
+            (s for s in schema or [] if s.get("implementation") == app), None)
+    if not template:
+        warn(f"could not read Prowlarr {app} application schema")
+        return
+    payload = dict(template)
+    payload.pop("id", None)
+    payload.pop("presets", None)
+    payload.update({
+        "name": app,
+        "implementation": app,
+        "implementationName": app,
+        "configContract": f"{app}Settings",
+        "enable": True,
+        "syncLevel": template.get("syncLevel") or "fullSync",
+        "tags": [],
+    })
+    field_values = {
+        "prowlarrUrl": "http://prowlarr:9696",
+        "baseUrl": base_url,
+        "apiKey": api_key,
+        "authUsername": "",
+        "authPassword": "",
+    }
+    fields = []
+    for field in payload.get("fields", []):
+        field = dict(field)
+        if field.get("name") in field_values:
+            field["value"] = field_values[field["name"]]
+        fields.append(field)
+    payload["fields"] = fields
+    status, _ = request("POST", f"{url}/api/v1/applications/test",
+                        headers=headers, body=payload)
+    if status not in (200, 201, 204):
+        warn(f"Prowlarr {app} connection test failed (HTTP {status}); skipping application")
+        return
+    status, resp = request("POST", f"{url}/api/v1/applications",
+                           headers=headers, body=payload)
+    if status in (200, 201):
+        log(f"connected {app} to Prowlarr")
+    else:
+        warn(f"could not connect {app} to Prowlarr (HTTP {status}: {resp})")
+
+
+if prowlarr_key and wait_app(PROWLARR_URL, prowlarr_headers, "v1"):
+    ensure_arr_auth(PROWLARR_URL, prowlarr_headers, "prowlarr",
+                    "PROWLARR_PASSWORD", "v1")
+    ensure_prowlarr_application(
+        PROWLARR_URL, prowlarr_headers, "Radarr", "http://radarr:7878",
+        radarr_key)
+    ensure_prowlarr_application(
+        PROWLARR_URL, prowlarr_headers, "Sonarr", "http://sonarr:8989",
+        sonarr_key)
+else:
+    warn("Prowlarr API did not come up; skipping Prowlarr setup")
 
 
 # ------------------------------------------------------------------ Seerr --
@@ -715,6 +797,6 @@ PY
 # permissions after configuration so secrets stay owner-only.
 for dir in "$LOCAL_DIR/.seerr/config" "$LOCAL_DIR/.radarr/config" \
   "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config" \
-  "$LOCAL_DIR/.sabnzbd/config"; do
+  "$LOCAL_DIR/.sabnzbd/config" "$LOCAL_DIR/.prowlarr/config"; do
   [ -d "$dir" ] && chmod -R u+rwX,go-rwx "$dir"
 done
