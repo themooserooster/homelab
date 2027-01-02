@@ -521,3 +521,10 @@ else:
     else:
         log("Seerr still needs Jellyfin onboarding in the browser, then re-run this script")
 PY
+
+# Apps rewrite their config files with the process umask; re-assert private
+# permissions after configuration so secrets stay owner-only.
+for dir in "$LOCAL_DIR/.seerr/config" "$LOCAL_DIR/.radarr/config" \
+  "$LOCAL_DIR/.sonarr/config" "$LOCAL_DIR/.qbittorrent/config"; do
+  [ -d "$dir" ] && chmod -R u+rwX,go-rwx "$dir"
+done

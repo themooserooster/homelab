@@ -23,17 +23,19 @@ set -euo pipefail
 # The destination is BACKUP_DIR from local/.env (default
 # /mnt/media/homelab-backups). The script refuses to back up onto the OS
 # filesystem — that almost always means the backup drive isn't mounted.
-# Backups are plain timestamped directories (backup-YYYYMMDD-HHMMSS/);
-# the newest KEEP are kept, older ones are pruned. Everything the script
-# creates is root-only: backups contain secrets. BACKUP_INFO.txt is
-# written last — a backup directory without it is an incomplete/failed
-# run and is safe to delete.
+# Backups are encrypted archives (backup-YYYYMMDD-HHMMSS.tar.gz.gpg), using
+# a root-only key at /etc/homelab-backup.key (generate/keep an offline copy
+# of that key for disaster recovery). The newest KEEP are kept, older ones
+# are pruned. Everything the script creates is root-only: backups contain
+# secrets. BACKUP_INFO.txt is written into the staging directory before it
+# is encrypted.
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 LOCAL_DIR="$(dirname "$SCRIPT_DIR")"
 ENV_FILE="$LOCAL_DIR/.env"
 KEEP=7
 DEFAULT_BACKUP_DIR="/mnt/media/homelab-backups"
+BACKUP_KEY="/etc/homelab-backup.key"
 
 log() { printf '\n==> %s\n' "$*"; }
 
@@ -49,6 +51,14 @@ if ! command -v docker >/dev/null 2>&1; then
   echo "ERROR: Docker CLI is not installed." >&2
   exit 1
 fi
+if ! command -v gpg >/dev/null 2>&1; then
+  echo "ERROR: gpg is required for encrypted backups." >&2
+  exit 1
+fi
+if [ ! -f "$BACKUP_KEY" ]; then
+  ( umask 077; head -c 48 /dev/urandom | base64 -w0 > "$BACKUP_KEY"; echo >> "$BACKUP_KEY" )
+fi
+chmod 600 "$BACKUP_KEY"
 
 # BACKUP_DIR from local/.env; .env files created before this variable
 # existed fall back to the default so they keep working unchanged.
@@ -184,6 +194,18 @@ EOF
 
 restart_stack
 
+ARCHIVE="$DEST.tar.gz.gpg"
+log "Encrypting backup archive"
+if ! tar -C "$BACKUP_DIR" -czf - "$(basename "$DEST")" |
+    gpg --batch --yes --quiet --pinentry-mode loopback \
+      --symmetric --cipher-algo AES256 --s2k-mode 3 \
+      --s2k-digest-algo SHA512 --passphrase-file "$BACKUP_KEY" \
+      --output "$ARCHIVE"; then
+  echo "ERROR: encryption failed; leaving plain staging directory $DEST." >&2
+  exit 1
+fi
+rm -rf "$DEST"
+
 log "Pruning old backups (keeping $KEEP)"
 shopt -s nullglob
 backups=("$BACKUP_DIR"/backup-*)
@@ -195,4 +217,4 @@ else
   echo "  Nothing to prune."
 fi
 
-log "Backup complete: $DEST ($(du -sh "$DEST" | cut -f1))"
+log "Backup complete: $ARCHIVE ($(du -sh "$ARCHIVE" | cut -f1))"

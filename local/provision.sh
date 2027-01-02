@@ -121,9 +121,9 @@ JELLYFIN_MEDIA_DIR="$(grep -E '^JELLYFIN_MEDIA_DIR=' "$ENV_FILE" | tail -n1 | cu
 JELLYFIN_MEDIA_DIR="${JELLYFIN_MEDIA_DIR:-/mnt/jellyfin/media}"
 
 # -------------------------------------------------------- SSH and firewall
-log "Installing OpenSSH Server, UFW, and unattended-upgrades"
+log "Installing OpenSSH Server, UFW, unattended-upgrades, and GnuPG"
 apt-get update
-apt-get install -y openssh-server ufw unattended-upgrades
+apt-get install -y openssh-server ufw unattended-upgrades gnupg
 systemctl enable --now ssh
 
 # Install the invoking user's public keys BEFORE disabling password auth, so
@@ -446,6 +446,13 @@ log "Installing weekly Compose image update timer"
 "$SCRIPT_DIR/scripts/install-compose-update-timer.sh"
 
 # ---------------------------------------------------- Backup timer ---------
+# Backups are encrypted with a root-only key generated once; keep an offline
+# copy of /etc/homelab-backup.key for disaster recovery.
+if [ ! -f /etc/homelab-backup.key ]; then
+  log "Generating backup encryption key"
+  ( umask 077; head -c 48 /dev/urandom | base64 -w0 > /etc/homelab-backup.key; echo >> /etc/homelab-backup.key )
+fi
+chmod 600 /etc/homelab-backup.key
 log "Installing daily state backup timer"
 "$SCRIPT_DIR/scripts/install-backup-timer.sh"
 
